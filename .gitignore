@@ -1,0 +1,18 @@
+# 凭据与本地环境
+.env
+.env.*
+!.env.example
+
+# 运行时输出与缓存
+out/
+.probe/
+.build/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# 编辑器 / 系统文件
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

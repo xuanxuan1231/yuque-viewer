@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>语雀文章只读分析</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b9a63'/%3E%3Cpath d='M16 25c-4.5 0-8-3.4-8-7.8 0-4.7 4-7.6 8.3-8.2 2.4-.3 4.6-1.2 6.2-2.8 1 2 1.5 4.2 1.5 6.8 0 6.9-3.4 12-8 12Z' fill='none' stroke='white' stroke-width='2.2' stroke-linejoin='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <div class="page">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 20A7 7 0 0 1 9.8 6.1C15.5 5 17 4.48 19 2c1 2 2 4.18 2 8 0 5.5-4.78 10-10 10Z"/><path d="M2 21c0-3 1.85-5.36 5.08-6C9.5 14.52 12 13 13 12"/></svg>
+        </div>
+        <div class="brand-text">
+          <h1>语雀文章只读分析</h1>
+          <p>正文、互动、历史版本与涉及用户，一页看清</p>
+        </div>
+      </div>
+      <div class="top-pills" aria-label="工具特性">
+        <span class="pill pill-accent">只读 GET</span>
+        <span class="pill">凭据不落盘</span>
+      </div>
+    </header>
+
+    <section class="panel fetch-panel">
+      <form id="fetch-form" novalidate autocomplete="off">
+        <div class="form-grid">
+          <label class="field" for="url-input">
+            <span class="field-label">文章链接</span>
+            <input id="url-input" name="url" type="text" inputmode="url" spellcheck="false" placeholder="https://pkuschool.yuque.com/tqpgmr/helloswx/myxlf" required>
+          </label>
+          <label class="field" for="token-input">
+            <span class="field-label">语雀 Token <span class="tag-opt">可选</span></span>
+            <span class="input-wrap">
+              <input id="token-input" name="token" type="password" spellcheck="false" autocomplete="off" placeholder="X-Auth-Token，用于读取正文与版本">
+              <button type="button" class="icon-btn" id="toggle-token" aria-label="显示 Token" title="显示 / 隐藏">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+              </button>
+            </span>
+          </label>
+          <button type="submit" class="btn btn-primary" id="submit-btn">
+            <span class="spinner spinner-btn" aria-hidden="true"></span>
+            <span id="submit-label">开始抓取</span>
+          </button>
+        </div>
+
+        <div class="form-foot">
+          <button type="button" class="link-btn" id="toggle-advanced" aria-expanded="false" aria-controls="advanced">
+            高级选项 <span class="caret" aria-hidden="true">▾</span>
+          </button>
+          <span class="foot-hint">仅本机请求语雀只读接口；组织内部门（如「北大附中 - 高中部」）需登录 Cookie。Token 与 Cookie 不写入磁盘或日志。</span>
+        </div>
+
+        <div class="advanced" id="advanced" hidden>
+          <label class="field adv-cookie" for="cookie-input">
+            <span class="field-label">Cookie <span class="tag-opt">可选 · 组织部门与读者明细</span></span>
+            <input id="cookie-input" type="password" spellcheck="false" autocomplete="off" placeholder="浏览器 Cookie 请求头原样粘贴，登录后读取组织部门 / 读者明细">
+          </label>
+          <label class="field" for="version-detail-select">
+            <span class="field-label">历史版本正文</span>
+            <select id="version-detail-select">
+              <option value="0">不抓取（默认）</option>
+              <option value="1">最近 1 个版本</option>
+              <option value="3">最近 3 个版本</option>
+              <option value="10">最近 10 个版本</option>
+            </select>
+          </label>
+          <div class="checks" role="group" aria-label="抓取选项">
+            <label class="check"><input type="checkbox" id="opt-enrich" checked><span>补全用户资料</span></label>
+            <label class="check"><input type="checkbox" id="opt-extra" checked><span>watch / follow 用户</span></label>
+            <label class="check"><input type="checkbox" id="opt-members"><span>团队成员</span><span class="tag-scope">group:read</span></label>
+            <label class="check"><input type="checkbox" id="opt-stats"><span>团队统计</span><span class="tag-scope">statistic:read</span></label>
+          </div>
+        </div>
+      </form>
+
+      <div class="status" id="status" hidden aria-live="polite">
+        <span class="spinner" aria-hidden="true"></span>
+        <span class="status-text" id="status-text">正在抓取…</span>
+      </div>
+      <div class="alert" id="error-box" role="alert" hidden></div>
+    </section>
+
+    <section class="intro" id="intro" aria-label="功能简介">
+      <div class="intro-item">
+        <span class="intro-no">01</span>
+        <div><h3>抓取文章</h3><p>正文、元数据、目录、历史版本记录</p></div>
+      </div>
+      <div class="intro-item">
+        <span class="intro-no">02</span>
+        <div><h3>汇总互动</h3><p>评论、点赞用户，按权限探测读者明细</p></div>
+      </div>
+      <div class="intro-item">
+        <span class="intro-no">03</span>
+        <div><h3>穿透用户</h3><p>按 ID 去重合并，支持搜索与多维筛选</p></div>
+      </div>
+    </section>
+
+    <main id="result" hidden>
+      <section class="hero panel" id="hero" aria-label="文章概览"></section>
+      <nav class="tabs" id="tabs" role="tablist" aria-label="结果视图"></nav>
+      <div id="tab-panels"></div>
+    </main>
+
+    <footer class="footer">
+      <span>只读工具：仅向语雀发送 GET 请求，不会修改文章、知识库或历史版本。</span>
+      <span>部门与读者阅读时间来自语雀接口返回，缺失时如实标注。</span>
+    </footer>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
