@@ -346,6 +346,17 @@
   // ======================================================================
   // 全局状态
   // ======================================================================
+  const STORE_KEYS = {
+    historyIndex: 'yuque.viewer.history.v1',
+    recordPrefix: 'yuque.viewer.record.v1.',
+    activeRecord: 'yuque.viewer.activeRecord.v1',
+    credMode: 'yuque.viewer.credMode.v1',
+    credToken: 'yuque.viewer.cred.token.v1',
+    credCookie: 'yuque.viewer.cred.cookie.v1',
+  };
+  const MAX_HISTORY = 12;
+  const CRED_MODES = ['session', 'local', 'memory'];
+
   const state = {
     report: null,
     markdown: '',
@@ -353,6 +364,9 @@
     base: 'yuque-report',
     tab: 'content',
     contentMode: 'rendered',
+    activeRecordId: null,
+    savedAt: null,
+    history: [],
     userById: new Map(),
     haystack: new Map(),
     user: { query: '', role: 'all', dept: 'all', deptPath: 'all', loc: 'all', sort: 'relevance', limit: 30, expanded: new Set() },
@@ -406,6 +420,357 @@
   function exportArticle() {
     if (!state.articleMarkdown) return;
     downloadFile(state.base + '.article.md', state.articleMarkdown, 'text/markdown');
+  }
+
+  // ======================================================================
+  // 本地存储：抓取记录（localStorage）与凭据（sessionStorage / localStorage）
+  // ======================================================================
+  function safeStorage(kind) {
+    try {
+      return kind === 'session' ? window.sessionStorage : window.localStorage;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function storageGet(store, key) {
+    try { return store ? store.getItem(key) : null; } catch (e) { return null; }
+  }
+
+  function storageSet(store, key, value) {
+    try {
+      if (!store) return false;
+      store.setItem(key, value);
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function storageRemove(store, key) {
+    try { if (store) store.removeItem(key); } catch (e) { /* 忽略 */ }
+  }
+
+  function readHistoryIndex() {
+    const raw = storageGet(safeStorage('local'), STORE_KEYS.historyIndex);
+    if (!raw) return [];
+    try {
+      const arr = JSON.parse(raw);
+      if (!Array.isArray(arr)) return [];
+      return arr.filter((it) => it && typeof it.id === 'string' && it.id);
+    } catch (e) {
+      return [];
+    }
+  }
+
+  function writeHistoryIndex(list) {
+    return storageSet(safeStorage('local'), STORE_KEYS.historyIndex, JSON.stringify(list));
+  }
+
+  function readHistoryRecord(id) {
+    const raw = storageGet(safeStorage('local'), STORE_KEYS.recordPrefix + id);
+    if (!raw) return null;
+    try {
+      const rec = JSON.parse(raw);
+      if (!rec || typeof rec !== 'object' || !rec.payload || typeof rec.payload !== 'object') return null;
+      return rec;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function removeRecordStorage(id) {
+    storageRemove(safeStorage('local'), STORE_KEYS.recordPrefix + id);
+  }
+
+  function makeRecordId() {
+    return 'r' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+  }
+
+  function recordMetaFromPayload(payload, submittedUrl) {
+    const rep = payload.report || {};
+    const art = rep.article || {};
+    const inp = rep.input || {};
+    const inter = rep.interactions || {};
+    const rd = inter.readers || {};
+    const rdSum = rd.summary || {};
+    const base = payload.file_base || 'yuque-report';
+    const urls = art.urls || {};
+    return {
+      title: art.title || '(无标题)',
+      url: urls.canonical || inp.original_url || inp.url || submittedUrl || '',
+      base,
+      stats: {
+        read_count: art.read_count !== null && art.read_count !== undefined ? art.read_count : null,
+        users: Array.isArray(rep.users) ? rep.users.length : 0,
+        comments: inter.comments && Array.isArray(inter.comments.items) ? inter.comments.items.length : null,
+        readers: Number(rdSum.visitor_count || 0),
+        readerVisits: Number(rdSum.visit_records || 0),
+      },
+    };
+  }
+
+  let historyStatusTimer = null;
+  function showHistoryStatus(text, isError) {
+    if (!ui.historyStatus) return;
+    clearTimeout(historyStatusTimer);
+    ui.historyStatus.textContent = text;
+    ui.historyStatus.hidden = false;
+    ui.historyStatus.classList.toggle('is-error', !!isError);
+    if (!isError) {
+      historyStatusTimer = setTimeout(() => {
+        if (ui.historyStatus) ui.historyStatus.hidden = true;
+      }, 6000);
+    }
+  }
+
+  function saveHistoryRecord(payload, submittedUrl) {
+    const local = safeStorage('local');
+    if (!local) {
+      showHistoryStatus('当前浏览器无法使用 localStorage，本次记录未保存；仍可正常查看并导出。', true);
+      return null;
+    }
+    const id = makeRecordId();
+    const savedAt = new Date().toISOString();
+    const meta = recordMetaFromPayload(payload, submittedUrl);
+    let recordText = '';
+    try {
+      recordText = JSON.stringify({ id, savedAt, ...meta, payload });
+    } catch (e) {
+      showHistoryStatus('序列化抓取记录失败，本次记录未保存到本机浏览器。', true);
+      return null;
+    }
+    // 单条记录预检：超过保守上限时不尝试写入，避免为腾空间误删旧记录
+    if (recordText.length > 4_500_000) {
+      const mb = (recordText.length * 2 / 1048576).toFixed(1);
+      showHistoryStatus('本条记录约 ' + mb + ' MB，超过 localStorage 可保存上限，未自动保存；仍可正常查看并导出 JSON。', true);
+      return null;
+    }
+
+    const index = readHistoryIndex();
+    while (index.length >= MAX_HISTORY) {
+      const old = index.pop();
+      removeRecordStorage(old.id);
+    }
+
+    let stored = false;
+    for (;;) {
+      if (storageSet(local, STORE_KEYS.recordPrefix + id, recordText)) {
+        stored = true;
+        break;
+      }
+      if (!index.length) break;
+      // 配额不足：自动清理最早的一条记录后重试
+      const old = index.pop();
+      removeRecordStorage(old.id);
+    }
+    if (!stored) {
+      removeRecordStorage(id);
+      writeHistoryIndex(index);
+      state.history = index;
+      renderHistory();
+      const mb = (recordText.length * 2 / 1048576).toFixed(1);
+      showHistoryStatus('浏览器 localStorage 空间不足，约 ' + mb + ' MB 的记录未能保存；已保留可用的旧记录，当前结果仍可查看并导出。', true);
+      return null;
+    }
+    const entry = { id, savedAt, ...meta };
+    index.unshift(entry);
+    if (!writeHistoryIndex(index)) {
+      removeRecordStorage(id);
+      showHistoryStatus('写入本机记录索引失败，本次记录未保存；仍可正常查看并导出。', true);
+      return null;
+    }
+    state.history = index;
+    state.activeRecordId = id;
+    storageSet(local, STORE_KEYS.activeRecord, id);
+    renderHistory();
+    return entry;
+  }
+
+  function renderHistory() {
+    const list = ui.historyList;
+    if (!list) return;
+    const items = state.history || [];
+    if (ui.historyCount) ui.historyCount.textContent = items.length + ' 条';
+    if (ui.historyClear) ui.historyClear.hidden = !items.length;
+    list.replaceChildren();
+    if (!items.length) {
+      list.append(h('div', { class: 'history-empty' }, '暂无抓取记录；抓取完成后会自动保存在当前浏览器。'));
+      return;
+    }
+    for (const it of items) {
+      const active = it.id === state.activeRecordId;
+      const st = it.stats || {};
+      const parts = [];
+      if (st.read_count !== null && st.read_count !== undefined) parts.push('阅读 ' + fmtNum(st.read_count));
+      parts.push('用户 ' + fmtNum(st.users || 0));
+      if (st.readers) parts.push('读者 ' + fmtNum(st.readers));
+      if (st.readerVisits) parts.push('访问记录 ' + fmtNum(st.readerVisits));
+      const viewBtn = h('button', {
+        class: 'btn btn-sm' + (active ? ' is-active' : ''), type: 'button',
+        disabled: active, title: active ? '当前正在查看这条记录' : '查看这条本机记录',
+        on: { click: () => loadHistoryRecord(it.id) },
+      }, active ? '查看中' : '查看');
+      const delBtn = h('button', {
+        class: 'btn btn-sm btn-danger-ghost', type: 'button', title: '从本机浏览器删除这条记录',
+        on: { click: () => deleteHistoryRecord(it.id) },
+      }, '删除');
+      list.append(h('div', { class: 'history-item' + (active ? ' is-active' : ''), dataset: { id: it.id } },
+        h('div', { class: 'history-main' },
+          h('div', { class: 'history-title', title: it.title || '' }, it.title || '(无标题)'),
+          h('div', { class: 'history-sub' },
+            h('span', { class: 'nowrap' }, '保存于 ' + fmtTime(it.savedAt, true)),
+            it.url ? h('span', { class: 'history-url', title: it.url }, it.url) : null)),
+        h('div', { class: 'history-stats' }, parts.join(' · ')),
+        h('div', { class: 'history-actions' }, viewBtn, delBtn)));
+    }
+  }
+
+  function clearCurrentView() {
+    state.report = null;
+    state.markdown = '';
+    state.articleMarkdown = '';
+    state.base = 'yuque-report';
+    state.activeRecordId = null;
+    state.savedAt = null;
+    storageRemove(safeStorage('local'), STORE_KEYS.activeRecord);
+    state.userById = new Map();
+    state.haystack = new Map();
+    userUI = null;
+    readerUI = null;
+    const hero = $('#hero'); if (hero) hero.replaceChildren();
+    const tabs = $('#tabs'); if (tabs) tabs.replaceChildren();
+    const host = $('#tab-panels'); if (host) host.replaceChildren();
+    ui.result.hidden = true;
+    ui.intro.hidden = false;
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+
+  function loadHistoryRecord(id, opts = {}) {
+    const rec = readHistoryRecord(id);
+    if (!rec) {
+      removeRecordStorage(id);
+      state.history = (state.history || []).filter((it) => it.id !== id);
+      writeHistoryIndex(state.history);
+      if (state.activeRecordId === id) {
+        state.activeRecordId = null;
+        storageRemove(safeStorage('local'), STORE_KEYS.activeRecord);
+        clearCurrentView();
+      }
+      renderHistory();
+      showHistoryStatus('这条本机记录已损坏或已被浏览器清理，无法读取，已从列表移除。', true);
+      return false;
+    }
+    applyPayload(rec.payload, { recordId: id, savedAt: rec.savedAt });
+    if (rec.url && ui.url) ui.url.value = rec.url;
+    if (!opts.silent) showHistoryStatus('已载入保存于 ' + fmtTime(rec.savedAt, true) + ' 的本机记录。', false);
+    return true;
+  }
+
+  function deleteHistoryRecord(id) {
+    removeRecordStorage(id);
+    state.history = (state.history || []).filter((it) => it.id !== id);
+    writeHistoryIndex(state.history);
+    if (state.activeRecordId === id) {
+      state.activeRecordId = null;
+      storageRemove(safeStorage('local'), STORE_KEYS.activeRecord);
+      clearCurrentView();
+    }
+    renderHistory();
+    showHistoryStatus('已删除本机保存的这条抓取记录。', false);
+  }
+
+  function clearAllHistory() {
+    const items = readHistoryIndex();
+    if (!items.length) {
+      state.history = [];
+      renderHistory();
+      return;
+    }
+    if (!window.confirm('确定清空本机浏览器保存的全部 ' + items.length + ' 条抓取记录吗？此操作不可恢复（已保存的 Token / Cookie 不受影响）。')) return;
+    for (const it of items) removeRecordStorage(it.id);
+    const local = safeStorage('local');
+    storageRemove(local, STORE_KEYS.historyIndex);
+    storageRemove(local, STORE_KEYS.activeRecord);
+    state.history = [];
+    clearCurrentView();
+    renderHistory();
+    showHistoryStatus('已清空本机浏览器保存的全部抓取记录。', false);
+  }
+
+  // ---- 凭据本地保存（默认 sessionStorage；可切换 localStorage 或不保存）----
+  function currentCredMode() {
+    const raw = storageGet(safeStorage('local'), STORE_KEYS.credMode);
+    return CRED_MODES.indexOf(raw) >= 0 ? raw : 'session';
+  }
+
+  function credStoreFor(mode) {
+    if (mode === 'local') return safeStorage('local');
+    if (mode === 'session') return safeStorage('session');
+    return null;
+  }
+
+  function updateCredStatus(note) {
+    if (!ui.credStatus) return;
+    const mode = ui.credStorage ? ui.credStorage.value : 'session';
+    let msg;
+    if (mode === 'memory') msg = '不保存；Token / Cookie 仅用于本次抓取请求';
+    else if (mode === 'local') msg = '保存在本机 localStorage（持久保存，共享设备请谨慎使用）';
+    else msg = '保存在本标签页 sessionStorage（关闭标签页后自动清除）';
+    ui.credStatus.textContent = note ? note : msg;
+  }
+
+  function clearStoredCreds() {
+    for (const kind of ['local', 'session']) {
+      const st = safeStorage(kind);
+      storageRemove(st, STORE_KEYS.credToken);
+      storageRemove(st, STORE_KEYS.credCookie);
+    }
+  }
+
+  function persistCreds(showNote = false) {
+    if (!ui.credStorage) return;
+    const mode = CRED_MODES.indexOf(ui.credStorage.value) >= 0 ? ui.credStorage.value : 'session';
+    storageSet(safeStorage('local'), STORE_KEYS.credMode, mode);
+    clearStoredCreds();
+    const token = ui.token.value.trim();
+    const cookie = ui.cookie.value.trim();
+    if (mode !== 'memory' && (token || cookie)) {
+      const st = credStoreFor(mode);
+      if (st) {
+        if (token) storageSet(st, STORE_KEYS.credToken, token);
+        if (cookie) storageSet(st, STORE_KEYS.credCookie, cookie);
+      }
+    }
+    updateCredStatus(showNote ? '已按所选方式保存到当前浏览器' : '');
+  }
+
+  function loadCredsToForm() {
+    const mode = currentCredMode();
+    if (ui.credStorage) ui.credStorage.value = mode;
+    const st = credStoreFor(mode);
+    let loaded = false;
+    if (st) {
+      const token = storageGet(st, STORE_KEYS.credToken);
+      const cookie = storageGet(st, STORE_KEYS.credCookie);
+      if (token) { ui.token.value = token; loaded = true; }
+      if (cookie) { ui.cookie.value = cookie; loaded = true; }
+    }
+    updateCredStatus(loaded ? '已从当前浏览器读取上次保存的凭据' : '');
+  }
+
+  function clearSavedCredsFromBrowser() {
+    clearStoredCreds();
+    ui.token.value = '';
+    ui.cookie.value = '';
+    updateCredStatus('已清除本机浏览器中保存的 Token 与 Cookie');
+  }
+
+  let credSaveTimer = null;
+  function schedulePersistCreds() {
+    updateCredStatus('');
+    clearTimeout(credSaveTimer);
+    credSaveTimer = setTimeout(() => persistCreds(false), 300);
   }
 
   // ======================================================================
@@ -2002,6 +2367,13 @@
     extra: $('#opt-extra'),
     members: $('#opt-members'),
     stats: $('#opt-stats'),
+    credStorage: $('#cred-storage-select'),
+    clearCreds: $('#clear-creds'),
+    credStatus: $('#cred-status'),
+    historyList: $('#history-list'),
+    historyCount: $('#history-count'),
+    historyClear: $('#history-clear'),
+    historyStatus: $('#history-status'),
   };
 
   let running = false;
@@ -2025,7 +2397,7 @@
     ui.error.textContent = '';
   }
 
-  function handlePayload(msg) {
+  function applyPayload(msg, opts = {}) {
     state.report = msg.report || {};
     state.markdown = msg.markdown || '';
     state.articleMarkdown = msg.article_markdown || '';
@@ -2033,6 +2405,11 @@
     state.tab = 'content';
     state.contentMode = 'rendered';
     state.versionsVisible = 25;
+    state.activeRecordId = opts.recordId || null;
+    state.savedAt = opts.savedAt || null;
+    const local = safeStorage('local');
+    if (opts.recordId) storageSet(local, STORE_KEYS.activeRecord, opts.recordId);
+    else storageRemove(local, STORE_KEYS.activeRecord);
     state.haystack = new Map();
     state.userById = new Map((state.report.users || []).map((u) => [u.id, u]));
     state.user = { query: '', role: 'all', dept: 'all', deptPath: 'all', loc: 'all', sort: 'relevance', limit: 30, expanded: new Set() };
@@ -2042,6 +2419,18 @@
     ui.intro.hidden = true;
     ui.result.hidden = false;
     renderAll();
+    renderHistory();
+  }
+
+  function handlePayload(msg, submittedUrl) {
+    const entry = saveHistoryRecord(msg, submittedUrl);
+    applyPayload(msg, {
+      recordId: entry ? entry.id : null,
+      savedAt: entry ? entry.savedAt : new Date().toISOString(),
+    });
+    if (entry) {
+      showHistoryStatus('已自动保存到本机浏览器 localStorage（' + fmtTime(entry.savedAt, true) + '）。', false);
+    }
   }
 
   function readForm() {
@@ -2073,10 +2462,12 @@
       return;
     }
 
+    const submittedUrl = url;
     setBusy(true);
-    ui.statusText.textContent = '正在连接本机服务…';
+    ui.statusText.textContent = '正在连接服务…';
     let gotResult = false;
     let streamError = '';
+    persistCreds(false);
 
     try {
       const res = await fetch('/api/inspect', {
@@ -2088,7 +2479,7 @@
       if (!res.ok) {
         let detail = '';
         try { detail = (await res.text()).slice(0, 300); } catch (err) { /* 忽略 */ }
-        throw new Error('本机服务返回 HTTP ' + res.status + (detail ? '：' + detail : ''));
+        throw new Error('服务返回 HTTP ' + res.status + (detail ? '：' + detail : ''));
       }
       if (!res.body) throw new Error('当前浏览器不支持流式读取响应，请更换现代浏览器。');
 
@@ -2104,7 +2495,7 @@
           if (msg.message) ui.statusText.textContent = msg.message;
         } else if (msg.type === 'result') {
           gotResult = true;
-          handlePayload(msg);
+          handlePayload(msg, submittedUrl);
         } else if (msg.type === 'error') {
           streamError = msg.message || '抓取失败';
         }
@@ -2124,11 +2515,11 @@
       if (buf.trim()) handleLine(buf);
 
       if (streamError) showError(streamError);
-      else if (!gotResult) showError('本机服务未返回结果，请查看运行 web_server.py 的终端输出。');
+      else if (!gotResult) showError('服务未返回结果，请稍后重试；本地运行时请查看 web_server.py 的终端输出。');
     } catch (err) {
       const msg = err && err.message ? err.message : String(err);
       if (/Failed to fetch|NetworkError|Load failed|fetch/i.test(msg) && !/HTTP \d+/.test(msg)) {
-        showError('无法连接本机服务，请确认 python web_server.py 仍在运行。');
+        showError('无法连接服务，请稍后重试；本地运行时请确认 python web_server.py 仍在运行，Vercel 部署请检查函数日志与超时设置。');
       } else {
         showError(msg);
       }
@@ -2160,6 +2551,25 @@
     // 凭据字段明确关闭自动填充与拼写记忆
     ui.token.setAttribute('autocomplete', 'off');
     ui.cookie.setAttribute('autocomplete', 'off');
+
+    if (ui.credStorage) ui.credStorage.addEventListener('change', () => persistCreds(true));
+    if (ui.clearCreds) ui.clearCreds.addEventListener('click', clearSavedCredsFromBrowser);
+    ui.token.addEventListener('input', schedulePersistCreds);
+    ui.cookie.addEventListener('input', schedulePersistCreds);
+    ui.token.addEventListener('change', () => persistCreds(false));
+    ui.cookie.addEventListener('change', () => persistCreds(false));
+    if (ui.historyClear) ui.historyClear.addEventListener('click', clearAllHistory);
+
+    // 恢复本机保存的凭据与抓取记录
+    loadCredsToForm();
+    state.history = readHistoryIndex();
+    renderHistory();
+    const activeId = storageGet(safeStorage('local'), STORE_KEYS.activeRecord);
+    if (activeId && state.history.some((it) => it.id === activeId)) {
+      loadHistoryRecord(activeId, { silent: true });
+    } else if (state.history.length) {
+      loadHistoryRecord(state.history[0].id, { silent: true });
+    }
   }
 
   init();

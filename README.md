@@ -1,11 +1,12 @@
 # 语雀文章只读分析
 
-输入语雀文章链接（可附 Token / 登录 Cookie），只读抓取文章正文、互动数据、历史版本、目录资源、**读者与每位读者的可见阅读时间线**，并按用户 ID 汇总所有涉及用户与组织内部门（如“北大附中 - 教师 - 高中部”）。提供**本地 Web 页面**与 **命令行（CLI）**两种用法。
+输入语雀文章链接（可附 Token / 登录 Cookie），只读抓取文章正文、互动数据、历史版本、目录资源、**读者与每位读者的可见阅读时间线**，并按用户 ID 汇总所有涉及用户与组织内部门（如“北大附中 - 教师 - 高中部”）。提供**本地 Web 页面**、**Vercel 部署**与 **命令行（CLI）**多种用法。
 
 - **只读**：对语雀只发送 `GET` 请求，不修改、不删除、不回滚任何云端数据。
-- **凭据不落盘**：Token / Cookie 只存在于当次请求内存中，不写入磁盘、日志、报告或浏览器存储。
+- **服务端不存凭据**：Token / Cookie 只随当次抓取请求进入内存，不写入服务端磁盘、日志、报告或抓取记录；浏览器端保存方式可在页面选择（默认 `sessionStorage`，可改为 `localStorage` 或仅内存）。
+- **抓取记录保存在浏览器**：成功抓取的记录自动保存在当前浏览器 `localStorage`（最多 12 条，超出配额时自动清理最早记录），可随时查看、删除或清空；不会上传到服务端。
 - **零第三方依赖**：仅使用 Python 3 标准库；页面不加载任何 CDN 资源。
-- **仅本机可访问**：Web 服务默认只监听 `127.0.0.1`。
+- **本地 / Vercel 均可运行**：本地 Web 服务默认只监听 `127.0.0.1`；部署到 Vercel 后通过同源 `/api/inspect` Python Serverless Function 执行只读抓取。
 
 > **关于部门**：语雀把“北大附中 - 在校学生 - 2029届 - 弘毅书院”“北大附中 - 教师 - 高中部”这类组织内部门放在登录会话专用的组织资料接口（`departments`）里，**仅凭 API Token 或未登录访问拿不到**。在页面“高级选项 → Cookie”粘贴浏览器登录 Cookie 后，工具会逐个读取并展示；不填 Cookie 时部门如实标为“未知”，不会误标成“未填写”。Cookie 同时解锁读者明细与更完整的组织 / 团队列表。
 
@@ -37,15 +38,35 @@ python web_server.py --port 9000
 | --- | --- | --- |
 | Cookie | 空 | 可选但推荐。粘贴浏览器请求头里的 `cookie` 原值后，可读取**组织内部门**（多部门完整路径，如“北大附中 - 教师 - 高中部”）、读者明细，以及更完整的组织 / 团队列表；需登录状态，读者明细还需文档管理权限 |
 | 历史版本正文 | 不抓取 | 额外抓取最近 1 / 3 / 10 个版本的正文详情 |
+| Token / Cookie 保存方式 | 仅本次标签页（`sessionStorage`） | 可选“仅本次标签页（`sessionStorage`，默认更安全，关闭标签页自动清除）”、“本机持久保存（`localStorage`，下次打开自动填充）”或“不保存（仅当前页面内存）”；可随时点击“清除已保存凭据” |
 | 补全用户资料 | 开 | 逐用户查询资料（部门 / 职位 / 所在地 / 组织 / 团队）；有 Cookie 时并发 5 路只读 GET |
 | watch / follow 用户 | 开 | 尝试抓取收藏、关注用户列表（通常为空） |
 | 团队成员 | 关 | 额外尝试 `group:read` 接口，需要对应 Token 权限 |
 | 团队统计 | 关 | 额外尝试 `statistic:read` 接口，需要对应 Token 权限 |
 
-**如何获取 Cookie**：在已登录语雀的浏览器中打开任意 `*.yuque.com/api/...` 请求（DevTools → Network），复制 Request Headers 里 `cookie:` 的完整值，粘贴到“高级选项 → Cookie”。Cookie 只在本机本次抓取中使用，不落盘、不写日志。
+**如何获取 Cookie**：在已登录语雀的浏览器中打开任意 `*.yuque.com/api/...` 请求（DevTools → Network），复制 Request Headers 里 `cookie:` 的完整值，粘贴到“高级选项 → Cookie”。Cookie 仅用于当前浏览器到抓取服务的请求；服务端只在当次请求内存中使用，不写入磁盘、日志、报告或抓取记录。
+
+**本地抓取记录（localStorage）**：每次成功抓取后，页面会把完整结果（报告、Markdown、正文）保存到当前浏览器的 `localStorage`，并在页面“本地抓取记录”中列出标题、保存时间、阅读量 / 用户数摘要。支持点击“查看”重新载入历史记录、单条“删除”和“清空记录”。记录仅保存在当前浏览器，不会上传或跨设备同步；受浏览器配额限制（通常约 5 MB），空间不足时会自动清理最早的记录，若单条记录过大则提示未保存（仍可正常查看与导出）。Token 与 Cookie 不会写入这些记录。
+
+### 部署到 Vercel
+
+项目已包含 Vercel 配置，可直接通过 GitHub 仓库部署，无需构建步骤、无需第三方依赖：
+
+1. 把仓库推送到 GitHub（SSH remote：`git@github.com:xuanxuan1231/yuque-viewer.git`）。
+2. 在 [Vercel Dashboard](https://vercel.com/new) 点击 **Add New… → Project**，导入 `xuanxuan1231/yuque-viewer`。
+3. Framework Preset 选 **Other**，Build Command、Output Directory、Install Command 均留空（使用默认值），点击 **Deploy**。
+4. 部署完成后访问分配的 `https://*.vercel.app` 域名即可使用；也可以安装 Vercel CLI 后在项目根目录执行 `vercel --prod`（需要本机有 Node.js）。
+
+部署结构：
+
+- 静态页面：`vercel.json` 把 `/`、`/static/style.css`、`/static/app.js` 重写到 `web/` 目录下的文件，并附加 CSP / 安全响应头。
+- 抓取接口：`api/inspect.py` 是 WSGI 形式的 Python Serverless Function（路由 `POST /api/inspect`），复用 `yuque_reader.run_inspect`，并且只读 GET 访问语雀；`vercel.json` 中通过 `includeFiles` 打包 `yuque_reader.py`，函数超时上限设为 60 秒。
+- 凭据与记录：Vercel 服务端不保存任何 Token / Cookie / 抓取记录；凭据只在当次函数请求内存中使用，抓取记录只存在访问者浏览器的 `localStorage`。
+- 耗时提示：Vercel 计划对函数执行时长有限制（Hobby 计划上限通常为 60 秒）；遇到超时可在页面取消勾选“补全用户资料”等耗时选项，或升级计划后调整 `vercel.json` 中的 `maxDuration`。Vercel 函数通常会缓冲响应，进度信息可能在抓取完成后一次性显示，但结果与导出不受影响。
 
 ### 页面内容
 
+- **本地抓取记录**：展示当前浏览器 `localStorage` 中保存的历史抓取记录（默认载入最近一条），可查看、单条删除或全部清空；记录中不含 Token / Cookie。
 - **概览**：文章标题、简介、作者与时间信息、阅读量 / 点赞 / 评论 / 版本 / 贡献者 / 涉及用户统计，以及 JSON、Markdown、正文三种导出。
 - **正文**：渲染后的文章正文（白名单清洗 HTML）与 Markdown 原文切换。
 - **用户**：所有涉及用户按 ID 去重。支持关键字搜索、按角色筛选、按部门状态（已知 / 未填写 / 未知）筛选、**按具体部门筛选**（如“北大附中”“北大附中 - 在校学生 - 2029届 - 弘毅书院”，选上级部门会包含其下所有子部门）、按所在地筛选、排序、展开查看多部门、组织内名称、参与记录与各来源原始快照。表格的部门列展示最具体的部门路径（完整多部门见悬停提示与详情）。搜索可匹配姓名、登录名、ID、部门（原始与格式化文本）、所在地、角色等。
@@ -89,6 +110,7 @@ python yuque_reader.py "https://pkuschool.yuque.com/tqpgmr/helloswx/myxlf"
 | `--out-dir` | 输出目录，默认 `out` |
 | `--no-enrich-users` | 跳过逐用户资料补全，速度更快，但部门 / 职位 / 所在地变为未知 |
 | `--enrich-workers N` | 用户资料补全的并发 GET 数，默认 4（只读） |
+| `--workers N` | 独立接口 / 历史版本详情 / 读者明细 / 互动列表等并发 GET 数，默认 4（只读；`--delay` 仍作为全局最小请求间隔） |
 | `--readers auto\|on\|off` | 读者明细探测策略，默认 `auto` |
 | `--no-extra-actions` | 不尝试 watch / follow 用户列表 |
 | `--version-detail-count N` | 额外抓取最近 N 个版本详情 |
@@ -130,17 +152,18 @@ python yuque_reader.py "https://pkuschool.yuque.com/tqpgmr/helloswx/myxlf"
 - 语雀 Web 接口未在官方文档中公开，可能随语雀升级而变动；失败会记录 HTTP 状态与原因，不影响其他模块。
 - 页面展示的所有时间均由 UTC 转为北京时间（UTC+8），与浏览器所在时区无关。
 - 组织内部门只在登录 Cookie 有效、且目标用户属于该组织并已加入部门时可读；不配置 Cookie 时只能读到公开 `department`（通常为 `null`）。
+- 抓取阶段已对相互独立的只读 GET 启用多线程并发：知识库/文档详情、目录/贡献者/历史版本（含版本详情）/评论/互动列表/读者明细、团队统计、以及逐用户资料补全；结果与能力列表顺序保持确定。为降低触发限流的风险，所有并发请求共享全局最小请求间隔（`--delay`），遇到 429/5xx 仍会按 `--max-retries` 重试。
 - 配置 Cookie 后读者明细通常会返回数百位读者，用户数随之增加，资料补全需要更多请求（已默认并发以缩短等待，进度会实时显示）。
 - 读者逐次访问记录受语雀接口限制：`pv_list` 只返回最近最多 1,000 条，超过部分（更早的访问）无法通过 API 获取；`uv_list` 独有的读者只能看到最近访问时间，看不到更早的逐次记录。工具会明确显示截断与数据来源，不会编造记录。
 
 ## 只读与隐私
 
 - `HttpClient` 只实现 `get_json` / `get_text`，底层 `urllib.request.Request` 始终为 `GET`；不存在 `POST / PUT / PATCH / DELETE` 调用。
-- 网页中的“开始抓取”是浏览器到本机 `127.0.0.1` 服务的请求；本机服务再向语雀发起只读 GET。
-- Web 页面使用 `Content-Security-Policy`，仅允许加载本站脚本与样式；正文 HTML 经过标签 / 属性白名单清洗。
-- Token 与 Cookie 不写入 `localStorage` / `sessionStorage` / URL；服务端访问日志只记录方法、路径、状态码，不记录请求体与请求头。
+- 网页中的“开始抓取”是浏览器到同源 `/api/inspect` 的请求：本地运行时由 `web_server.py` 处理，Vercel 部署时由 `api/inspect.py` Serverless Function 处理；服务端再向语雀发起只读 GET。
+- Web 页面使用 `Content-Security-Policy`（本地由 `web_server.py` 响应头下发，Vercel 由 `vercel.json` 下发），仅允许加载本站脚本与样式；正文 HTML 经过标签 / 属性白名单清洗。
+- **凭据存储**：默认保存到当前标签页的 `sessionStorage`（关闭标签页自动清除），可在页面改为 `localStorage` 持久保存或仅内存；Token / Cookie 从不写入 URL、抓取记录、报告、服务端日志，也不在响应中回显。`sessionStorage` / `localStorage` 均以明文保存在浏览器中，任何同源脚本都能读取；共享设备建议使用“不保存”并在使用后点击“清除已保存凭据”。
+- 抓取记录保存在 `localStorage`（键 `yuque.viewer.history.v1` 与 `yuque.viewer.record.v1.*`），记录中不包含 Token / Cookie；`.env` 已列入 `.gitignore`，请勿把真实 Token 提交到版本库或发给他人。
 - 报告中的凭据状态只显示“已配置 / 未配置”，不会出现 Token 或 Cookie 原文。
-- `.env` 已列入 `.gitignore`，请勿把真实 Token 提交到版本库或发给他人。
 
 ## 测试
 
@@ -148,20 +171,23 @@ python yuque_reader.py "https://pkuschool.yuque.com/tqpgmr/helloswx/myxlf"
 python -m unittest discover -s tests -v
 ```
 
-单元测试覆盖链接解析、`window.appData` 解析、正文资源提取、多部门合并与状态判定、组织内 profile（Cookie 模式）与站点域名校验、只读 HTTP 客户端、读者时间线 / 按读者聚合 / 截断标记、Markdown 报告生成（含读者逐次访问）和 Web 静态 / 流式接口，不访问外部网络。
+单元测试覆盖链接解析、`window.appData` 解析、正文资源提取、多部门合并与状态判定、组织内 profile（Cookie 模式）与站点域名校验、只读 HTTP 客户端、读者时间线 / 按读者聚合 / 截断标记、Markdown 报告生成（含读者逐次访问）、Web 静态 / 流式接口、Vercel 配置与 WSGI Serverless 入口，不访问外部网络。
 
 ## 项目结构
 
 ```text
-yuque_reader.py          采集内核 + 报告生成 + CLI
+yuque_reader.py          采集内核 + 报告生成 + CLI + run_inspect 共用事件流
 web_server.py            本地 Web 服务（流式 NDJSON）
+api/inspect.py           Vercel Python Serverless Function（WSGI，POST /api/inspect）
+vercel.json              Vercel 重写、函数配置与安全响应头
+.vercelignore            部署时排除 out/、.env、测试与缓存
 web/index.html           页面骨架
 web/style.css            界面样式
-web/app.js               前端逻辑（DOM 构建、搜索筛选、正文清洗、导出）
+web/app.js               前端逻辑（DOM 构建、搜索筛选、正文清洗、本地记录、凭据存储、导出）
 启动网页版.bat            Windows 一键启动
 .env.example             环境变量示例（仅键名）
 tests/test_core.py       标准库单元测试
-out/                     示例文章的一次测试输出（可删除）
+out/                     示例文章的一次测试输出（可删除，不部署）
 ```
 
 `out/` 中保留了需求示例文章 `https://pkuschool.yuque.com/tqpgmr/helloswx/myxlf` 的一次实际运行结果，供对照字段结构；阅读量等实时数据在你重新抓取时会更新。

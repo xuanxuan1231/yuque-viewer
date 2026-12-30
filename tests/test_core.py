@@ -7,11 +7,13 @@
 
 from __future__ import annotations
 
+import importlib.util
 import io
 import json
 import os
 import sys
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.parse
@@ -986,9 +988,11 @@ class TestReaderTimeline(unittest.TestCase):
         res = base._collect_readers(999, 888)
 
         self.assertTrue(res["attempted"])
-        self.assertEqual([c[0] for c in calls], [
+        # 三个读者接口并发抓取：调用顺序不固定，但结果与能力列表顺序保持确定
+        self.assertCountEqual([c[0] for c in calls], [
             "/api/docs/999/pv_list", "/api/docs/999/uv_list", "/api/docs/999/context_users",
         ])
+        self.assertEqual(len(calls), 3)
         self.assertTrue(all(c[1] == {"book_id": 888} for c in calls))
 
         # 阅读时间线：严格按时间倒序（最新在前），共 5 条
@@ -1087,6 +1091,172 @@ class TestReaderTimeline(unittest.TestCase):
         self.assertEqual(res["summary"]["visitors_only_in_uv"], 0)
         self.assertFalse(res["summary"]["pv_records_truncated"])
         self.assertEqual(base._reader_stats, {})
+
+
+# ---------------------------------------------------------------------------
+# 多线程并发抓取（相互独立的只读 GET）
+# ---------------------------------------------------------------------------
+
+class TestThreadedFetch(unittest.TestCase):
+    def setUp(self) -> None:
+        self.ref = core.parse_article_url(SAMPLE_URL)
+
+    def test_reader_endpoints_run_in_parallel_and_keep_capability_order(self) -> None:
+        barrier = threading.Barrier(3, timeout=5)
+        calls = []
+        lock = threading.Lock()
+
+        class ParallelClient:
+            token = FAKE_TOKEN
+            cookie = None
+
+            def get_json(self, path, params=None, *, label="", auth=True):
+                with lock:
+                    calls.append(path)
+                # 若三个接口是串行执行，等待 3 方会超时失败；并发执行则同时到达并放行
+                barrier.wait()
+                if path.endswith("/pv_list"):
+                    return {"data": {"pv": 1, "recentVisitHistory": [
+                        {"user_id": 1, "updated_at": "2026-01-01T00:00:00.000Z", "user": {"id": 1, "login": "a", "name": "A"}},
+                    ]}}
+                if path.endswith("/uv_list"):
+                    return {"data": {"uv": 1, "recentVisitors": []}}
+                if path.endswith("/context_users"):
+                    return {"data": []}
+                raise AssertionError("未预期的路径：" + path)
+
+        base = core.Inspector(self.ref, ParallelClient(), readers_mode="on", workers=3)
+        res = base._collect_readers(1, 2)
+        self.assertTrue(res["attempted"])
+        self.assertEqual(res["summary"]["visit_records"], 1)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual([cap["path"] for cap in base.capabilities], [
+            "/api/docs/1/pv_list", "/api/docs/1/uv_list", "/api/docs/1/context_users",
+        ])
+
+    def test_version_details_run_in_parallel_and_keep_order(self) -> None:
+        barrier = threading.Barrier(4, timeout=5)
+        versions = [
+            {"id": i, "doc_id": 1, "slug": f"v{i}", "title": f"版本 {i}", "user_id": 1,
+             "created_at": f"2026-01-0{i}T00:00:00.000Z"}
+            for i in range(1, 5)
+        ]
+
+        class ParallelClient:
+            token = FAKE_TOKEN
+            cookie = None
+
+            def get_json(self, path, params=None, *, label="", auth=True):
+                if path == "/api/v2/doc_versions":
+                    return {"data": versions}
+                if path.startswith("/api/v2/doc_versions/"):
+                    vid = int(path.rsplit("/", 1)[1])
+                    barrier.wait()
+                    # 故意让较小 ID 更晚返回，验证输出仍按版本列表顺序
+                    time.sleep(0.01 * (5 - vid))
+                    return {"data": {"id": vid, "title": f"版本 {vid}", "user_id": 1}}
+                raise AssertionError("未预期的路径：" + path)
+
+        base = core.Inspector(
+            self.ref, ParallelClient(), readers_mode="off", enrich_workers=1, workers=4,
+            version_detail_count=4,
+        )
+        res = base._collect_versions(1)
+        self.assertTrue(res["ok"])
+        self.assertEqual([d["id"] for d in res["details"]], [1, 2, 3, 4])
+        self.assertEqual([cap["label"] for cap in base.capabilities], [
+            "官方 v2 · 历史版本列表",
+            "官方 v2 · 历史版本详情 #1",
+            "官方 v2 · 历史版本详情 #2",
+            "官方 v2 · 历史版本详情 #3",
+            "官方 v2 · 历史版本详情 #4",
+        ])
+
+    def test_group_stats_run_in_parallel(self) -> None:
+        barrier = threading.Barrier(4, timeout=5)
+
+        class ParallelClient:
+            token = FAKE_TOKEN
+            cookie = None
+
+            def get_json(self, path, params=None, *, label="", auth=True):
+                if "/api/v2/groups/" in path and "/statistics" in path:
+                    barrier.wait()
+                    return {"data": {"path": path}}
+                raise AssertionError("未预期的路径：" + path)
+
+        base = core.Inspector(self.ref, ParallelClient(), group_stats=True, workers=4)
+        stats, members = base._collect_group_extras()
+        self.assertIsNone(members)
+        self.assertEqual(list(stats.keys()), ["statistics", "statistics/members", "statistics/books", "statistics/docs"])
+        self.assertTrue(all(item["ok"] for item in stats.values()))
+        self.assertEqual(len(base.capabilities), 4)
+        self.assertTrue(all(cap["ok"] for cap in base.capabilities))
+
+    def test_run_parallel_collects_report_in_deterministic_order(self) -> None:
+        class Client:
+            token = FAKE_TOKEN
+            cookie = None
+            request_log = []
+            base_url = core.API_BASE
+
+            def get_text(self, url, *, label="", auth=True):
+                raise core.HttpError(404, "需要登录", url)
+
+            def get_json(self, path, params=None, *, label="", auth=True):
+                if path == "/api/v2/repos/tqpgmr/helloswx":
+                    return {"data": {"name": "知识库", "creator_id": 10}}
+                if path == "/api/v2/repos/tqpgmr/helloswx/docs/myxlf":
+                    return {"data": {
+                        "id": 123, "book_id": 456, "title": "测试文章", "body": "# 正文",
+                        "user_id": 10, "user": {"id": 10, "login": "author", "name": "作者"},
+                    }}
+                if path == "/api/docs/123":
+                    return {"data": {"title": "测试文章", "user": {"id": 10, "login": "author", "name": "作者"}}}
+                if path == "/api/v2/repos/tqpgmr/helloswx/toc":
+                    return {"data": []}
+                if path == "/api/docs/123/contributors":
+                    return {"data": [{"id": 11, "login": "contributor", "name": "贡献者"}]}
+                if path == "/api/v2/doc_versions":
+                    return {"data": [{"id": 1, "title": "版本 1", "user_id": 10}]}
+                if path == "/api/comments":
+                    return {"data": []}
+                if path == "/api/actions/users":
+                    action = (params or {}).get("action_type")
+                    items = [{"id": 20, "login": "fan", "name": "粉丝", "action_created_at": "2026-01-01T00:00:00.000Z"}] if action == "like" else []
+                    return {"data": items, "meta": {"hasMore": False}}
+                if path == "/api/docs/123/pv_list":
+                    return {"data": {"pv": 0, "recentVisitHistory": []}}
+                if path == "/api/docs/123/uv_list":
+                    return {"data": {"uv": 0, "recentVisitors": []}}
+                if path == "/api/docs/123/context_users":
+                    return {"data": []}
+                raise AssertionError("未预期的路径：" + path)
+
+        base = core.Inspector(
+            self.ref, Client(), enrich_users=False, readers_mode="auto",
+            include_extra_actions=True, enrich_workers=1, workers=4,
+        )
+        report = base.run()
+        self.assertEqual(report["article"]["title"], "测试文章")
+        self.assertEqual(report["article"]["body_markdown"], "# 正文")
+        labels = [cap["label"] for cap in report["capabilities"]]
+        self.assertEqual(labels[:5], [
+            "公开页面 · window.appData（组织/团队/知识库/文档元数据）",
+            "官方 v2 · 知识库信息",
+            "官方 v2 · 文档详情与正文",
+            "Web · 文档详情（含 Lake 内容与作者对象）",
+            "官方 v2 · 知识库目录",
+        ])
+        self.assertLess(labels.index("Web · 贡献者列表"), labels.index("官方 v2 · 历史版本列表"))
+        self.assertLess(labels.index("Web · 读者明细 pv_list"), labels.index("Web · 读者明细 uv_list"))
+        self.assertLess(labels.index("Web · 读者明细 uv_list"), labels.index("Web · 读者明细 context_users"))
+        users = {u["id"]: u for u in report["users"]}
+        self.assertIn(10, users)
+        self.assertIn(11, users)
+        self.assertIn(20, users)
+        self.assertEqual(report["interactions"]["likes"]["fetched_count"], 1)
+        self.assertFalse(report["meta"]["cookie_configured"])
 
 
 # ---------------------------------------------------------------------------
@@ -1247,6 +1417,9 @@ class TestWebServer(unittest.TestCase):
             html = resp.read().decode("utf-8")
         self.assertIn('id="fetch-form"', html)
         self.assertIn('id="tab-panels"', html)
+        self.assertIn('id="history-panel"', html)
+        self.assertIn('id="history-list"', html)
+        self.assertIn('id="cred-storage-select"', html)
         self.assertIn("/static/app.js", html)
 
         with self._get("/static/style.css") as resp:
@@ -1262,6 +1435,9 @@ class TestWebServer(unittest.TestCase):
             self.assertEqual(resp.headers.get("Cache-Control"), "no-store")
             js = resp.read().decode("utf-8")
         self.assertIn("sanitizeHtml", js)
+        self.assertIn("yuque.viewer.history.v1", js)
+        self.assertIn("sessionStorage", js)
+        self.assertIn("saveHistoryRecord", js)
         self.assertNotIn(FAKE_TOKEN, js)
 
     def test_favicon_returns_204(self) -> None:
@@ -1361,12 +1537,110 @@ class TestWebServer(unittest.TestCase):
         self.assertFalse(captured["kwargs"]["include_extra_actions"])
         self.assertTrue(captured["kwargs"]["group_stats"])
         self.assertGreaterEqual(captured["kwargs"]["enrich_workers"], 1)
+        self.assertGreaterEqual(captured["kwargs"]["workers"], 1)
         self.assertNotIn(FAKE_TOKEN, raw)
         self.assertNotIn(FAKE_COOKIE, raw)
         log_text = "\n".join(SERVER_LOG_LINES)
         self.assertIn("POST /api/inspect", log_text)
         self.assertNotIn(FAKE_TOKEN, log_text)
         self.assertNotIn(FAKE_COOKIE, log_text)
+
+
+class TestVercelDeployment(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.vercel_cfg = json.loads((ROOT / "vercel.json").read_text(encoding="utf-8"))
+        spec = importlib.util.spec_from_file_location("vercel_inspect", ROOT / "api" / "inspect.py")
+        cls.mod = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        spec.loader.exec_module(cls.mod)
+
+    @staticmethod
+    def _call(method: str = "POST", body: bytes = b"", content_length=None):
+        status_headers = {}
+
+        def start_response(status, headers):
+            status_headers["status"] = status
+            status_headers["headers"] = dict(headers)
+
+        environ = {
+            "REQUEST_METHOD": method,
+            "CONTENT_LENGTH": str(len(body) if content_length is None else content_length),
+            "wsgi.input": io.BytesIO(body),
+        }
+        chunks = TestVercelDeployment.mod.app(environ, start_response)
+        return status_headers["status"], status_headers["headers"], b"".join(chunks)
+
+    def test_vercel_config_rewrites_static_and_function(self) -> None:
+        cfg = self.vercel_cfg
+        rewrites = {r["source"]: r["destination"] for r in cfg.get("rewrites", [])}
+        self.assertEqual(rewrites["/"], "/web/index.html")
+        self.assertEqual(rewrites["/static/app.js"], "/web/app.js")
+        self.assertEqual(rewrites["/static/style.css"], "/web/style.css")
+        fn = cfg["functions"]["api/inspect.py"]
+        self.assertEqual(fn["includeFiles"], "yuque_reader.py")
+        self.assertGreaterEqual(fn["maxDuration"], 30)
+        ignore = (ROOT / ".vercelignore").read_text(encoding="utf-8")
+        self.assertIn("out/", ignore)
+        self.assertIn(".env", ignore)
+
+    def test_wsgi_rejects_non_post_and_invalid_payload(self) -> None:
+        status, headers, body = self._call("GET")
+        self.assertTrue(status.startswith("405"))
+        self.assertEqual(json.loads(body)["error"], "Method Not Allowed")
+        status, headers, body = self._call("POST", b"{bad json")
+        self.assertTrue(status.startswith("400"))
+        self.assertIn("请求解析失败", json.loads(body)["error"])
+        status, headers, body = self._call("POST", b"{}", content_length=2_000_001)
+        self.assertTrue(status.startswith("413"))
+
+    def test_wsgi_inspect_returns_ndjson_events_without_leaking_credentials(self) -> None:
+        captured = {}
+
+        class FakeInspector:
+            def __init__(self, ref, client, **kwargs):
+                captured["token"] = client.token
+                captured["cookie"] = client.cookie
+                captured["progress"] = kwargs.get("progress")
+
+            def run(self):
+                if captured["progress"]:
+                    captured["progress"]("模拟进度 1/1")
+                return make_report()
+
+        payload = {
+            "url": SAMPLE_URL,
+            "token": FAKE_TOKEN,
+            "cookie": FAKE_COOKIE,
+            "enrich_users": True,
+            "include_extra_actions": False,
+            "version_detail_count": 999,
+        }
+        with mock.patch.object(core, "Inspector", FakeInspector):
+            status, headers, body = self._call("POST", json.dumps(payload).encode("utf-8"))
+        self.assertTrue(status.startswith("200"))
+        self.assertIn("application/x-ndjson", headers["Content-Type"])
+        raw = body.decode("utf-8")
+        events = [json.loads(line) for line in raw.splitlines() if line.strip()]
+        self.assertEqual([e["type"] for e in events], ["start", "progress", "result"])
+        self.assertEqual(events[1]["message"], "模拟进度 1/1")
+        self.assertEqual(events[2]["file_base"], "tqpgmr_helloswx_myxlf")
+        self.assertEqual(events[2]["report"]["article"]["title"], "测试文章")
+        self.assertEqual(captured["token"], FAKE_TOKEN)
+        self.assertEqual(captured["cookie"], FAKE_COOKIE)
+        self.assertNotIn(FAKE_TOKEN, raw)
+        self.assertNotIn(FAKE_COOKIE, raw)
+
+    def test_wsgi_invalid_url_emits_error_without_leaking_credentials(self) -> None:
+        payload = {"url": "https://example.com/a/b/c", "token": FAKE_TOKEN, "cookie": FAKE_COOKIE}
+        status, headers, body = self._call("POST", json.dumps(payload).encode("utf-8"))
+        self.assertTrue(status.startswith("200"))
+        raw = body.decode("utf-8")
+        events = [json.loads(line) for line in raw.splitlines() if line.strip()]
+        self.assertEqual([e["type"] for e in events], ["error"])
+        self.assertIn("仅支持 *.yuque.com", events[0]["message"])
+        self.assertNotIn(FAKE_TOKEN, raw)
+        self.assertNotIn(FAKE_COOKIE, raw)
 
 
 if __name__ == "__main__":

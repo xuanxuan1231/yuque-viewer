@@ -20,7 +20,9 @@ import json
 import os
 import re
 import sys
+import threading
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -517,6 +519,9 @@ class HttpClient:
         self.verbose = verbose
         self.request_log: List[Dict[str, Any]] = []
         self._requests_started = 0
+        # 多线程并发 GET 时保护请求计数、访问日志与请求起始节流
+        self._lock = threading.Lock()
+        self._next_request_at = 0.0
 
     def _headers(self, auth: bool = True, accept: Optional[str] = None) -> Dict[str, str]:
         h = {
@@ -561,29 +566,42 @@ class HttpClient:
             return re.sub(r"\s+", " ", text)[:240]
         return f"HTTP {status}" if status else "请求失败"
 
+    def _throttle(self) -> None:
+        """全局请求起始节流：多线程时仍保持 delay 的最小请求间隔，避免并发突发触发限流。"""
+        if self.delay <= 0:
+            return
+        with self._lock:
+            now = time.monotonic()
+            start_at = max(now, self._next_request_at)
+            self._next_request_at = start_at + self.delay
+        wait = start_at - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+
     def _log(self, label: str, url: str, status: Optional[int], ok: bool, nbytes: int, error: Optional[str]) -> None:
         entry: Dict[str, Any] = {
             "label": label, "method": "GET", "url": url, "status": status, "ok": ok, "bytes": nbytes,
         }
         if error:
             entry["error"] = error
-        self.request_log.append(entry)
-        if self.verbose:
-            mark = "OK " if ok else "ERR"
-            line = f"[{mark}] {status or '-'} {label} {url}"
-            if error:
-                line += f" -> {error}"
-            try:
-                print(line, file=sys.stderr)
-            except Exception:
-                pass
+        with self._lock:
+            self.request_log.append(entry)
+            if self.verbose:
+                mark = "OK " if ok else "ERR"
+                line = f"[{mark}] {status or '-'} {label} {url}"
+                if error:
+                    line += f" -> {error}"
+                try:
+                    print(line, file=sys.stderr)
+                except Exception:
+                    pass
 
     def _request(self, url: str, *, label: str, auth: bool = True, accept: Optional[str] = None) -> Tuple[bytes, int]:
         last_err: Optional[HttpError] = None
         for attempt in range(1, self.max_retries + 1):
-            if self.delay:
-                time.sleep(self.delay)
-            self._requests_started += 1
+            self._throttle()
+            with self._lock:
+                self._requests_started += 1
             headers = self._headers(auth=auth, accept=accept)
             # 只构造 GET 请求：不传 data，不设置 method 为其它值
             req = urllib.request.Request(url, headers=headers)
@@ -674,6 +692,7 @@ class InspectorBase:
         group_stats: bool = False,
         group_members: bool = False,
         enrich_workers: int = 4,
+        workers: int = 4,
         progress: Optional[Any] = None,
     ) -> None:
         self.ref = ref
@@ -686,10 +705,15 @@ class InspectorBase:
         self.group_stats = bool(group_stats)
         self.group_members = bool(group_members)
         self.enrich_workers = max(1, int(enrich_workers))
+        self.workers = max(1, int(workers))
         self.progress_cb = progress
         # 组织空间站点（如 https://pkuschool.yuque.com），由 run() 从公开页面元数据解析
         self.org_host: Optional[str] = None
 
+        # 多线程并发抓取时保护共享状态（用户表 / capabilities / 进度回调）
+        self._lock = threading.RLock()
+        self._emit_lock = threading.Lock()
+        self._tls = threading.local()
         self.capabilities: List[Dict[str, Any]] = []
         self.users: Dict[int, Dict[str, Any]] = {}
         self._comment_stats: Dict[int, Dict[str, int]] = {}
@@ -712,9 +736,75 @@ class InspectorBase:
     def emit(self, message: str) -> None:
         if self.progress_cb:
             try:
-                self.progress_cb(message)
+                with self._emit_lock:
+                    self.progress_cb(message)
             except Exception:
                 pass
+
+    # ---- 能力记录（并发任务内先写线程本地缓冲，再按任务顺序合并）----
+    def _record_capability(self, cap: Dict[str, Any]) -> None:
+        buf = getattr(self._tls, "cap_buffer", None)
+        if buf is not None:
+            buf.append(cap)
+            return
+        with self._lock:
+            self.capabilities.append(cap)
+
+    def _record_capabilities(self, caps: List[Dict[str, Any]]) -> None:
+        if not caps:
+            return
+        buf = getattr(self._tls, "cap_buffer", None)
+        if buf is not None:
+            buf.extend(caps)
+            return
+        with self._lock:
+            self.capabilities.extend(caps)
+
+    def _task_capture_caps(self, fn: Any, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Tuple[Any, List[Dict[str, Any]], Optional[BaseException]]:
+        prev = getattr(self._tls, "cap_buffer", None)
+        buf: List[Dict[str, Any]] = []
+        self._tls.cap_buffer = buf
+        err: Optional[BaseException] = None
+        result: Any = None
+        try:
+            result = fn(*args, **kwargs)
+        except BaseException as e:  # 交由调用线程按任务顺序重新抛出
+            err = e
+        finally:
+            self._tls.cap_buffer = prev
+        return result, buf, err
+
+    def _run_parallel(self, tasks: List[Tuple[Any, Tuple[Any, ...], Dict[str, Any]]], max_workers: Optional[int] = None) -> List[Any]:
+        """并发执行相互独立的只读任务；按传入顺序返回结果并合并 capabilities，保证输出确定性。"""
+        if not tasks:
+            return []
+        if len(tasks) == 1:
+            fn, args, kwargs = tasks[0]
+            return [fn(*args, **kwargs)]
+        workers = max(1, min(int(max_workers or self.workers), len(tasks)))
+        if workers <= 1:
+            return [fn(*args, **kwargs) for fn, args, kwargs in tasks]
+        results: List[Any] = [None] * len(tasks)
+        caps_by_idx: List[List[Dict[str, Any]]] = [[] for _ in tasks]
+        errors: List[Optional[BaseException]] = [None] * len(tasks)
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="yuque-fetch") as pool:
+            future_map = {}
+            for idx, (fn, args, kwargs) in enumerate(tasks):
+                future_map[pool.submit(self._task_capture_caps, fn, args, kwargs)] = idx
+            for fut in as_completed(future_map):
+                idx = future_map[fut]
+                try:
+                    result, caps, err = fut.result()
+                except BaseException as e:
+                    result, caps, err = None, [], e
+                results[idx] = result
+                caps_by_idx[idx] = caps
+                errors[idx] = err
+        self._record_capabilities([cap for caps in caps_by_idx for cap in caps])
+        for err in errors:
+            if err is not None:
+                raise err
+        return results
 
     # ---- 能力记录 ----
     @staticmethod
@@ -762,7 +852,7 @@ class InspectorBase:
             "ok": False, "http_status": None, "message": None, "count": None,
             "note": note, "hint": None,
         }
-        self.capabilities.append(cap)
+        self._record_capability(cap)
         try:
             data = self.client.get_json(path, params, label=label, auth=auth)
             cap["ok"] = True
@@ -790,11 +880,12 @@ class InspectorBase:
     def _ensure_user(self, uid: Any) -> Optional[Dict[str, Any]]:
         if not isinstance(uid, int) or isinstance(uid, bool):
             return None
-        rec = self.users.get(uid)
-        if rec is None:
-            rec = {"id": uid, "sources": {}, "involvements": [], "enrich": {}}
-            self.users[uid] = rec
-        return rec
+        with self._lock:
+            rec = self.users.get(uid)
+            if rec is None:
+                rec = {"id": uid, "sources": {}, "involvements": [], "enrich": {}}
+                self.users[uid] = rec
+            return rec
 
     def register_user(self, user_obj: Any, source: str, role: Optional[str] = None, detail: Optional[str] = None) -> Optional[Dict[str, Any]]:
         if not isinstance(user_obj, dict):
@@ -804,35 +895,38 @@ class InspectorBase:
             return None
         if user_obj.get("type") in ("Group", "Book", "Doc", "Organization", "Repo", "Team"):
             return None
-        rec = self._ensure_user(uid)
-        if rec is None:
-            return None
-        rec["sources"][source] = user_obj
-        if role:
-            self.add_involvement(uid, role, detail, source)
-        return rec
+        with self._lock:
+            rec = self._ensure_user(uid)
+            if rec is None:
+                return None
+            rec["sources"][source] = user_obj
+            if role:
+                self.add_involvement(uid, role, detail, source)
+            return rec
 
     def register_unknown_user(self, uid: Any, role: Optional[str] = None, detail: Optional[str] = None, source: Optional[str] = None) -> Optional[Dict[str, Any]]:
-        rec = self._ensure_user(uid)
-        if rec is None:
-            return None
-        if role:
-            self.add_involvement(uid, role, detail, source)
-        return rec
+        with self._lock:
+            rec = self._ensure_user(uid)
+            if rec is None:
+                return None
+            if role:
+                self.add_involvement(uid, role, detail, source)
+            return rec
 
     def add_involvement(self, uid: Any, role: str, detail: Optional[str] = None, source: Optional[str] = None) -> None:
-        rec = self._ensure_user(uid)
-        if rec is None:
-            return
-        for inv in rec["involvements"]:
-            if inv.get("role") == role and inv.get("detail") == detail:
-                if source and not inv.get("source"):
-                    inv["source"] = source
+        with self._lock:
+            rec = self._ensure_user(uid)
+            if rec is None:
                 return
-        inv: Dict[str, Any] = {"role": role, "detail": detail}
-        if source:
-            inv["source"] = source
-        rec["involvements"].append(inv)
+            for inv in rec["involvements"]:
+                if inv.get("role") == role and inv.get("detail") == detail:
+                    if source and not inv.get("source"):
+                        inv["source"] = source
+                    return
+            inv: Dict[str, Any] = {"role": role, "detail": detail}
+            if source:
+                inv["source"] = source
+            rec["involvements"].append(inv)
 
     # ---- 用户资料补全（Web 只读接口）----
     def org_profile_base(self) -> Optional[str]:
@@ -872,13 +966,13 @@ class InspectorBase:
         org_base = self.org_profile_base()
         if not self.enrich_users:
             for _key, tmpl, label in ENRICH_ENDPOINTS:
-                self.capabilities.append({
+                self._record_capability({
                     "label": label, "method": "GET", "path": tmpl, "query": {}, "ok": False,
                     "http_status": None, "message": "未执行", "count": 0,
                     "note": "已禁用用户资料补全（--no-enrich-users / 页面选项）",
                     "hint": "启用后可获取公开的部门、职位、所在地、组织与团队信息。",
                 })
-            self.capabilities.append({
+            self._record_capability({
                 "label": ORG_PROFILE_LABEL, "method": "GET", "path": "/api/users/{uid}/profile",
                 "query": {}, "ok": False, "http_status": None, "message": "未执行", "count": 0,
                 "note": "已禁用用户资料补全（--no-enrich-users / 页面选项）",
@@ -947,7 +1041,7 @@ class InspectorBase:
                 cap["hint"] = f"部分用户查询失败 {s['errors']}，详见各用户 enrichment_errors。"
             elif s["fail"] and not s["ok"]:
                 cap["hint"] = self._error_hint(tmpl, HttpError(s["status"], s["message"] or ""))
-            self.capabilities.append(cap)
+            self._record_capability(cap)
         if org_base:
             s = stats[ORG_PROFILE_KEY]
             calls = s["ok"] + s["fail"]
@@ -969,16 +1063,16 @@ class InspectorBase:
                 cap["hint"] = "接口均返回 HTTP 200，但没有任何用户返回组织字段：Cookie 可能已失效/未登录，或这些用户都不属于当前组织。"
             elif s["empty"]:
                 cap["note"] += f"；其中 {s['empty']} 位未返回组织字段（可能非本组织成员）"
-            self.capabilities.append(cap)
+            self._record_capability(cap)
         elif not getattr(self.client, "cookie", None):
-            self.capabilities.append({
+            self._record_capability({
                 "label": ORG_PROFILE_LABEL, "method": "GET", "path": "/api/users/{uid}/profile",
                 "query": {}, "ok": False, "http_status": None, "message": "未尝试", "count": None,
                 "note": "未配置登录 Cookie；语雀只在登录会话中返回组织内部门 departments（如「北大附中 - 高中部」），公开 Token 不返回",
                 "hint": "在「高级选项 → Cookie」或环境变量 YUQUE_COOKIE 中填写浏览器 Cookie 后重试。",
             })
         else:
-            self.capabilities.append({
+            self._record_capability({
                 "label": ORG_PROFILE_LABEL, "method": "GET", "path": "/api/users/{uid}/profile",
                 "query": {}, "ok": False, "http_status": None, "message": "未尝试", "count": None,
                 "note": "已配置 Cookie，但未能从公开页面确定组织站点域名（window.appData 缺少 organization.host）",
@@ -1287,7 +1381,7 @@ class Inspector(InspectorBase):
             "label": label, "method": "GET", "path": candidates[0], "query": {}, "ok": False,
             "http_status": None, "message": None, "count": None, "note": None, "hint": None,
         }
-        self.capabilities.append(cap)
+        self._record_capability(cap)
         for url in candidates:
             try:
                 text = self.client.get_text(url, label="公开页面 HTML", auth=False)
@@ -1353,24 +1447,28 @@ class Inspector(InspectorBase):
                 detail += f"（{fmt_date(d['min'])} 至 {fmt_date(d['max'])}）"
             self.add_involvement(uid, "历史版本发布者", detail, "v2.doc_versions")
         n = min(self.version_detail_count, len(section["items"]))
-        for idx in range(n):
-            vid = section["items"][idx].get("id")
-            if vid is None:
-                continue
-            self.emit(f"抓取历史版本详情 {idx + 1}/{n}（版本 {vid}）…")
-            r = self.fetch(
-                f"官方 v2 · 历史版本详情 #{vid}", f"/api/v2/doc_versions/{vid}",
-                note="官方 v2 接口；需要 Token",
-            )
-            d = unwrap(r)
-            if isinstance(d, dict):
-                du = d.get("user") if isinstance(d.get("user"), dict) else {}
-                section["details"].append({
-                    "id": d.get("id"), "title": d.get("title"), "user_id": d.get("user_id"),
-                    "created_at": d.get("created_at"), "format": d.get("format"),
-                    "body_md": d.get("body_md"), "body_html": d.get("body_html"),
-                    "user": {k: du.get(k) for k in ("id", "login", "name") if k in du},
-                })
+        vids = [section["items"][idx].get("id") for idx in range(n)]
+        vids = [vid for vid in vids if vid is not None]
+        if vids:
+            self.emit(f"并发抓取历史版本详情（共 {len(vids)} 个）…")
+            detail_responses = self._run_parallel([
+                (
+                    self.fetch,
+                    (f"官方 v2 · 历史版本详情 #{vid}", f"/api/v2/doc_versions/{vid}"),
+                    {"note": "官方 v2 接口；需要 Token"},
+                )
+                for vid in vids
+            ])
+            for r in detail_responses:
+                d = unwrap(r)
+                if isinstance(d, dict):
+                    du = d.get("user") if isinstance(d.get("user"), dict) else {}
+                    section["details"].append({
+                        "id": d.get("id"), "title": d.get("title"), "user_id": d.get("user_id"),
+                        "created_at": d.get("created_at"), "format": d.get("format"),
+                        "body_md": d.get("body_md"), "body_html": d.get("body_html"),
+                        "user": {k: du.get(k) for k in ("id", "login", "name") if k in du},
+                    })
         return section
 
     # ---- 评论 ----
@@ -1468,50 +1566,57 @@ class Inspector(InspectorBase):
         return {"ok": first_ok, "count": len(derived), "items": derived}
 
     # ---- 点赞 / watch / follow ----
+    def _collect_one_action(self, doc_id: int, action: str) -> Tuple[bool, List[Dict[str, Any]]]:
+        role_names = {"watch": "Watch 用户（action=watch）", "follow": "Follow 用户（action=follow）"}
+        items: List[Any] = []
+        ok = False
+        offset = 0
+        for page in range(1, self.max_pages + 1):
+            label = f"Web · 互动用户列表（action_type={action}）" if page == 1 else f"Web · 互动用户列表（action_type={action}，第 {page} 页）"
+            params: Dict[str, Any] = {
+                "target_type": "Doc", "target_id": doc_id, "action_type": action, "limit": 100,
+            }
+            if offset:
+                params["offset"] = offset
+            j = self.fetch(label, "/api/actions/users", params, note="Web 只读接口（未公开）")
+            if j is None:
+                break
+            if page == 1:
+                ok = True
+            batch = j.get("data") if isinstance(j, dict) else None
+            if not isinstance(batch, list):
+                break
+            items.extend(batch)
+            has_more = bool((j.get("meta") or {}).get("hasMore")) if isinstance(j, dict) else False
+            if not has_more or not batch:
+                break
+            offset += len(batch)
+        compact: List[Dict[str, Any]] = []
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            uid = it.get("id")
+            if not isinstance(uid, int):
+                continue
+            self.register_user(it, f"web.actions.{action}.user")
+            ts = it.get("action_created_at")
+            if action == "like":
+                self._like_times.setdefault(uid, [])
+                if ts:
+                    self._like_times[uid].append(ts)
+            else:
+                self.add_involvement(uid, role_names.get(action, action), None, f"web.actions.{action}")
+            compact.append({"id": uid, "login": it.get("login"), "name": it.get("name"), "action_created_at": ts})
+        return ok, compact
+
     def _collect_actions(self, doc_id: int) -> Dict[str, Dict[str, Any]]:
         out: Dict[str, Dict[str, Any]] = {}
         actions = ["like"] + (["watch", "follow"] if self.include_extra_actions else [])
-        role_names = {"watch": "Watch 用户（action=watch）", "follow": "Follow 用户（action=follow）"}
-        for action in actions:
-            items: List[Any] = []
-            ok = False
-            offset = 0
-            for page in range(1, self.max_pages + 1):
-                label = f"Web · 互动用户列表（action_type={action}）" if page == 1 else f"Web · 互动用户列表（action_type={action}，第 {page} 页）"
-                params: Dict[str, Any] = {
-                    "target_type": "Doc", "target_id": doc_id, "action_type": action, "limit": 100,
-                }
-                if offset:
-                    params["offset"] = offset
-                j = self.fetch(label, "/api/actions/users", params, note="Web 只读接口（未公开）")
-                if j is None:
-                    break
-                if page == 1:
-                    ok = True
-                batch = j.get("data") if isinstance(j, dict) else None
-                if not isinstance(batch, list):
-                    break
-                items.extend(batch)
-                has_more = bool((j.get("meta") or {}).get("hasMore")) if isinstance(j, dict) else False
-                if not has_more or not batch:
-                    break
-                offset += len(batch)
-            compact: List[Dict[str, Any]] = []
-            for it in items:
-                if not isinstance(it, dict):
-                    continue
-                uid = it.get("id")
-                if not isinstance(uid, int):
-                    continue
-                self.register_user(it, f"web.actions.{action}.user")
-                ts = it.get("action_created_at")
-                if action == "like":
-                    self._like_times.setdefault(uid, [])
-                    if ts:
-                        self._like_times[uid].append(ts)
-                else:
-                    self.add_involvement(uid, role_names.get(action, action), None, f"web.actions.{action}")
-                compact.append({"id": uid, "login": it.get("login"), "name": it.get("name"), "action_created_at": ts})
+        # 三种互动类型相互独立，并发抓取；每一项内部仍按页顺序分页（offset 依赖上一页）
+        results = self._run_parallel([
+            (self._collect_one_action, (doc_id, action), {}) for action in actions
+        ])
+        for action, (ok, compact) in zip(actions, results):
             out[action] = {"ok": ok, "count": len(compact), "items": compact}
         for uid, times in self._like_times.items():
             detail = f"点赞时间：{fmt_time(max(times))}（北京时间）" if times else None
@@ -1544,6 +1649,9 @@ class Inspector(InspectorBase):
             "ts": ts,
         }
 
+    def _fetch_reader_endpoint(self, doc_id: int, book_id: Optional[int], name: str, label: str, note: str) -> Tuple[Any, Dict[str, Any]]:
+        return self.fetch_cap(label, f"/api/docs/{doc_id}/{name}", {"book_id": book_id}, note=note)
+
     def _collect_readers(self, doc_id: int, book_id: Optional[int]) -> Dict[str, Any]:
         result: Dict[str, Any] = {
             "attempted": False, "endpoints": {}, "extracted_users": [],
@@ -1555,7 +1663,7 @@ class Inspector(InspectorBase):
             for name, label in names:
                 note = "readers_mode=auto 且未提供 Token/Cookie" if self.readers_mode == "auto" else "已禁用读者明细探测"
                 hint = "提供 Token 或登录 Cookie 后会自动尝试。"
-                self.capabilities.append({
+                self._record_capability({
                     "label": label, "method": "GET", "path": f"/api/docs/{{id}}/{name}",
                     "query": {"book_id": book_id}, "ok": False, "http_status": None,
                     "message": "未尝试", "count": None, "note": note, "hint": hint,
@@ -1568,15 +1676,18 @@ class Inspector(InspectorBase):
             }
             return result
         result["attempted"] = True
-        self.emit("探测读者明细接口（pv_list / uv_list / context_users）…")
+        self.emit("并发探测读者明细接口（pv_list / uv_list / context_users）…")
         note = "Web 只读接口（未公开）；需要登录会话 Cookie 且具备文档管理/更新权限"
         pv_total: Optional[int] = None
         uv_total: Optional[int] = None
         pv_raw: List[Any] = []
         uv_raw: List[Any] = []
         context_user_ids: List[int] = []
-        for name, label in names:
-            j, cap = self.fetch_cap(label, f"/api/docs/{doc_id}/{name}", {"book_id": book_id}, note=note)
+        fetched = self._run_parallel([
+            (self._fetch_reader_endpoint, (doc_id, book_id, name, label, note), {})
+            for name, label in names
+        ])
+        for (name, _label), (j, cap) in zip(names, fetched):
             entry: Dict[str, Any] = {
                 "ok": bool(cap.get("ok")), "status": cap.get("http_status"),
                 "message": cap.get("message"), "hint": cap.get("hint"),
@@ -1714,8 +1825,9 @@ class Inspector(InspectorBase):
             self.add_involvement(uid, "读者", detail, src)
         visitor_ids = {v["user_id"] for v in visitors}
         for uid in context_user_ids:
-            if uid not in visitor_ids and uid in self.users:
-                self.add_involvement(uid, "读者", "出现在 context_users 列表（接口未提供阅读时间）", "readers.context_users")
+            with self._lock:
+                if uid not in visitor_ids and uid in self.users:
+                    self.add_involvement(uid, "读者", "出现在 context_users 列表（接口未提供阅读时间）", "readers.context_users")
         return result
 
     # ---- 可选：团队统计 / 团队成员 ----
@@ -1723,12 +1835,17 @@ class Inspector(InspectorBase):
         stats_out: Optional[Dict[str, Any]] = None
         members_out: Optional[Dict[str, Any]] = None
         if self.group_stats:
-            stats_out = {}
-            for suffix in ("statistics", "statistics/members", "statistics/books", "statistics/docs"):
-                j = self.fetch(
-                    f"官方 v2 · 团队统计 {suffix}", f"/api/v2/groups/{q(self.api_group)}/{suffix}",
-                    note="官方 v2 接口；需要 statistic:read 权限",
+            suffixes = ("statistics", "statistics/members", "statistics/books", "statistics/docs")
+            stats_responses = self._run_parallel([
+                (
+                    self.fetch,
+                    (f"官方 v2 · 团队统计 {suffix}", f"/api/v2/groups/{q(self.api_group)}/{suffix}"),
+                    {"note": "官方 v2 接口；需要 statistic:read 权限"},
                 )
+                for suffix in suffixes
+            ])
+            stats_out = {}
+            for suffix, j in zip(suffixes, stats_responses):
                 stats_out[suffix] = {"ok": j is not None, "data": unwrap(j) if j is not None else None}
         if self.group_members:
             members: List[Any] = []
@@ -1849,17 +1966,24 @@ class Inspector(InspectorBase):
         if app_doc.get("slug"):
             self.api_doc = str(app_doc.get("slug"))
 
-        # 2) 官方 v2：知识库 + 文档详情（Markdown 正文、阅读量、最新版本）
-        self.emit("调用官方 v2 接口获取文档详情与正文…")
-        repo_resp = self.fetch(
-            "官方 v2 · 知识库信息", f"/api/v2/repos/{q(self.api_group)}/{q(self.api_book)}",
-            note="官方 v2 接口；需要 Token",
-        )
+        # 2) 官方 v2：知识库 + 文档详情（并发 GET）
+        self.emit("调用官方 v2 接口获取文档详情与正文（并发 GET）…")
+        repo_resp, doc_resp = self._run_parallel([
+            (
+                self.fetch,
+                ("官方 v2 · 知识库信息", f"/api/v2/repos/{q(self.api_group)}/{q(self.api_book)}"),
+                {"note": "官方 v2 接口；需要 Token"},
+            ),
+            (
+                self.fetch,
+                (
+                    "官方 v2 · 文档详情与正文",
+                    f"/api/v2/repos/{q(self.api_group)}/{q(self.api_book)}/docs/{q(self.api_doc)}",
+                ),
+                {"note": "官方 v2 接口；需要 Token（返回 Markdown 正文、阅读量 read_count 等）"},
+            ),
+        ])
         repo = unwrap(repo_resp) if isinstance(unwrap(repo_resp), dict) else {}
-        doc_resp = self.fetch(
-            "官方 v2 · 文档详情与正文", f"/api/v2/repos/{q(self.api_group)}/{q(self.api_book)}/docs/{q(self.api_doc)}",
-            note="官方 v2 接口；需要 Token（返回 Markdown 正文、阅读量 read_count 等）",
-        )
         v2doc = unwrap(doc_resp) if isinstance(unwrap(doc_resp), dict) else {}
         if not v2doc and not app_doc:
             raise YuqueError("无法获取文档信息：官方 v2 接口失败（可能未配置 Token、Token 无效或链接有误），且公开页面未解析到 window.appData。请检查链接与 Token 后重试。")
@@ -1871,38 +1995,55 @@ class Inspector(InspectorBase):
         self.doc_id = doc_id
         self.book_id = book_id if isinstance(book_id, int) else None
 
-        # 3) Web 文档详情（Lake 内容、作者对象）
-        self.emit("抓取文档详情、目录与贡献者…")
-        web_resp = self.fetch(
-            "Web · 文档详情（含 Lake 内容与作者对象）", f"/api/docs/{doc_id}",
-            params={"book_id": self.book_id}, note="公开只读 Web 接口（未公开文档，仅作补充）",
-        )
+        # 3-10) 后续接口只依赖 doc_id / book_id，彼此独立，统一并发抓取（按任务顺序合并结果）
+        def fetch_web_doc() -> Any:
+            return self.fetch(
+                "Web · 文档详情（含 Lake 内容与作者对象）", f"/api/docs/{doc_id}",
+                params={"book_id": self.book_id}, note="公开只读 Web 接口（未公开文档，仅作补充）",
+            )
+
+        def fetch_toc_section() -> Dict[str, Any]:
+            toc_resp = self.fetch(
+                "官方 v2 · 知识库目录", f"/api/v2/repos/{q(self.api_group)}/{q(self.api_book)}/toc",
+                note="官方 v2 接口；需要 Token",
+            )
+            toc_items = as_list(toc_resp) if toc_resp is not None else []
+            return self._build_toc(toc_resp, toc_items, doc_id, self.api_doc)
+
+        def fetch_contributors() -> List[Dict[str, Any]]:
+            contrib_resp = self.fetch(
+                "Web · 贡献者列表", f"/api/docs/{doc_id}/contributors",
+                params={"book_id": self.book_id}, note="Web 只读接口（未公开）",
+            )
+            contrib_raw = as_list(contrib_resp) if contrib_resp is not None else []
+            compact: List[Dict[str, Any]] = []
+            for cu in contrib_raw:
+                if isinstance(cu, dict):
+                    self.register_user(cu, "web.contributors", "贡献者")
+                    compact.append({
+                        k: cu.get(k) for k in (
+                            "id", "login", "name", "role", "isPaid", "member_level",
+                            "description", "followers_count", "following_count", "status",
+                        ) if k in cu
+                    })
+            return compact
+
+        self.emit("并发抓取文档详情、目录、贡献者、历史版本、评论、互动与读者明细…")
+        (
+            web_resp, toc_section, contributors, versions,
+            comments_section, actions_section, readers_section, group_data,
+        ) = self._run_parallel([
+            (fetch_web_doc, (), {}),
+            (fetch_toc_section, (), {}),
+            (fetch_contributors, (), {}),
+            (self._collect_versions, (doc_id,), {}),
+            (self._collect_comments, (doc_id, self.book_id), {}),
+            (self._collect_actions, (doc_id,), {}),
+            (self._collect_readers, (doc_id, self.book_id), {}),
+            (self._collect_group_extras, (), {}),
+        ])
         web_doc = unwrap(web_resp) if isinstance(unwrap(web_resp), dict) else {}
-
-        # 4) 目录
-        toc_resp = self.fetch(
-            "官方 v2 · 知识库目录", f"/api/v2/repos/{q(self.api_group)}/{q(self.api_book)}/toc",
-            note="官方 v2 接口；需要 Token",
-        )
-        toc_items = as_list(toc_resp) if toc_resp is not None else []
-        toc_section = self._build_toc(toc_resp, toc_items, doc_id, self.api_doc)
-
-        # 5) 贡献者
-        contrib_resp = self.fetch(
-            "Web · 贡献者列表", f"/api/docs/{doc_id}/contributors",
-            params={"book_id": self.book_id}, note="Web 只读接口（未公开）",
-        )
-        contrib_raw = as_list(contrib_resp) if contrib_resp is not None else []
-        contributors: List[Dict[str, Any]] = []
-        for cu in contrib_raw:
-            if isinstance(cu, dict):
-                self.register_user(cu, "web.contributors", "贡献者")
-                contributors.append({
-                    k: cu.get(k) for k in (
-                        "id", "login", "name", "role", "isPaid", "member_level",
-                        "description", "followers_count", "following_count", "status",
-                    ) if k in cu
-                })
+        group_stats_data, group_members_data = group_data
 
         # 6) 文档相关人员角色
         v2book = v2doc.get("book") if isinstance(v2doc.get("book"), dict) else {}
@@ -1930,9 +2071,7 @@ class Inspector(InspectorBase):
         if isinstance(group_owner_id, int):
             self.register_unknown_user(group_owner_id, "团队所有者", f"团队「{group_name}」的 owner_id")
 
-        # 7) 历史版本
-        self.emit("抓取历史版本列表…")
-        versions = self._collect_versions(doc_id)
+        # 7) 历史版本已在并发阶段完成（versions）
 
         # 8) 正文与资源提取
         body_markdown = first_val(v2doc.get("body"))
@@ -1955,14 +2094,8 @@ class Inspector(InspectorBase):
         for mid in mentioned_ids:
             self.register_unknown_user(mid, "正文中被提及", "正文 HTML 中的用户 ID 标记（data-user-id）")
 
-        # 9) 评论、点赞 / watch / follow、读者明细
-        self.emit("抓取评论与互动数据（评论 / 点赞 / 读者明细）…")
-        comments_section = self._collect_comments(doc_id, self.book_id)
-        actions_section = self._collect_actions(doc_id)
-        readers_section = self._collect_readers(doc_id, self.book_id)
-
-        # 10) 可选：团队统计 / 团队成员
-        group_stats_data, group_members_data = self._collect_group_extras()
+        # 9) 评论、点赞 / watch / follow、读者明细已在并发阶段完成
+        # 10) 可选的团队统计 / 团队成员已在并发阶段完成；补充团队成员角色
         if self._member_roles:
             for uid, role_text in self._member_roles.items():
                 if uid in self.users and self.users[uid].get("involvements"):
@@ -2636,8 +2769,80 @@ def render_markdown(rep: Dict[str, Any], article_filename: Optional[str] = None)
 
 
 # ---------------------------------------------------------------------------
-# 命令行入口与输出文件
+# Web / Serverless 共用的抓取事件流（NDJSON 的每条事件）
 # ---------------------------------------------------------------------------
+
+def run_inspect(payload: Dict[str, Any], emit: Any, *, enrich_workers: int = 5, workers: int = 4) -> None:
+    """执行一次只读抓取并通过 emit 回调发送事件：start / progress / result / error。
+
+    本地 web_server.py 与 Vercel 函数 api/inspect.py 共用本函数。
+    Token / Cookie 只进入本次请求的 HttpClient 内存，不写入事件、报告或日志。
+    """
+    try:
+        url = str(payload.get("url") or "").strip()
+        token = str(payload.get("token") or "").strip()
+        cookie = str(payload.get("cookie") or "").strip()
+        ref = parse_article_url(url)
+        readers = str(payload.get("readers") or "auto").lower()
+        if readers not in ("auto", "on", "off"):
+            readers = "auto"
+        try:
+            vdc = int(payload.get("version_detail_count") or 0)
+        except (TypeError, ValueError):
+            vdc = 0
+        vdc = max(0, min(vdc, 20))
+        try:
+            max_pages = int(payload.get("max_pages") or 8)
+        except (TypeError, ValueError):
+            max_pages = 8
+        max_pages = max(1, min(max_pages, 20))
+
+        emit({"type": "start", "message": "开始只读抓取…"})
+        client = HttpClient(
+            base_url=API_BASE, token=token or None, cookie=cookie or None,
+            referer=ref.canonical_url, origin=f"{ref.scheme}://{ref.host}",
+            timeout=25.0, delay=0.03, max_retries=3,
+        )
+        inspector = Inspector(
+            ref, client, max_pages=max_pages,
+            enrich_users=bool(payload.get("enrich_users", True)),
+            readers_mode=readers,
+            version_detail_count=vdc,
+            include_extra_actions=bool(payload.get("include_extra_actions", True)),
+            group_stats=bool(payload.get("group_stats", False)),
+            group_members=bool(payload.get("group_members", False)),
+            enrich_workers=max(1, int(enrich_workers)),
+            workers=max(1, min(int(workers), 8)),
+            progress=lambda msg: emit({"type": "progress", "message": msg}),
+        )
+        report = inspector.run()
+        inp = report.get("input") or {}
+        base = sanitize_filename(f"{inp.get('group')}_{inp.get('book')}_{inp.get('doc')}")
+        markdown = render_markdown(report, article_filename=f"{base}.article.md")
+        article_md = build_article_markdown(report)
+        emit({
+            "type": "result", "report": report, "markdown": markdown,
+            "article_markdown": article_md, "file_base": base,
+        })
+    except (YuqueError, ValueError) as e:
+        try:
+            emit({"type": "error", "message": str(e)})
+        except OSError:
+            pass
+    except HttpError as e:
+        try:
+            emit({"type": "error", "message": f"HTTP {e.status}: {e.message}"})
+        except OSError:
+            pass
+    except (BrokenPipeError, ConnectionResetError):
+        raise
+    except Exception as e:  # 服务端堆栈只打印到控制台，不含 Token/Cookie
+        traceback.print_exc()
+        try:
+            emit({"type": "error", "message": f"服务内部错误：{e}"})
+        except OSError:
+            pass
+
 
 def build_article_markdown(report: Dict[str, Any]) -> str:
     art = report.get("article") or {}
@@ -2714,6 +2919,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out-dir", default="out", help="输出目录（默认 out）")
     p.add_argument("--no-enrich-users", action="store_true", help="跳过逐用户资料补全（更快，但部门/职位/所在地等为未知）")
     p.add_argument("--enrich-workers", type=int, default=4, help="用户资料补全的并发 GET 数（默认 4）")
+    p.add_argument("--workers", type=int, default=4, help="独立接口 / 历史版本详情 / 读者明细等并发 GET 数（默认 4）")
     p.add_argument("--readers", choices=["auto", "on", "off"], default="auto", help="读者明细探测策略：auto=有凭据时尝试（默认），on=总是尝试，off=不尝试")
     p.add_argument("--no-extra-actions", action="store_true", help="不尝试 watch/follow 互动用户列表")
     p.add_argument("--version-detail-count", type=int, default=0, help="额外抓取最近 N 个历史版本的详情（含正文，默认 0）")
@@ -2754,7 +2960,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         readers_mode=args.readers, version_detail_count=args.version_detail_count,
         include_extra_actions=not args.no_extra_actions,
         group_stats=args.group_stats, group_members=args.group_members,
-        enrich_workers=args.enrich_workers,
+        enrich_workers=args.enrich_workers, workers=args.workers,
         progress=(lambda msg: print(f"  · {msg}")) if not args.verbose else None,
     )
     try:

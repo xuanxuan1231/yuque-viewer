@@ -1,0 +1,18 @@
+# 本地运行产物 / 私有数据 / 缓存，不上传到 Vercel
+out/
+.env
+.env.*
+!.env.example
+.probe/
+.build/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+tests/
+web_server.py
+README.md
+启动网页版.bat
+.env.example
+.git/
+.vscode/
+.idea/

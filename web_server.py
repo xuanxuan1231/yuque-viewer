@@ -19,7 +19,6 @@ import argparse
 import json
 import sys
 import time
-import traceback
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -147,68 +146,9 @@ class Handler(BaseHTTPRequestHandler):
             self._emit(obj)
 
         try:
-            url = str(payload.get("url") or "").strip()
-            token = str(payload.get("token") or "").strip()
-            cookie = str(payload.get("cookie") or "").strip()
-            ref = core.parse_article_url(url)
-            readers = str(payload.get("readers") or "auto").lower()
-            if readers not in ("auto", "on", "off"):
-                readers = "auto"
-            try:
-                vdc = int(payload.get("version_detail_count") or 0)
-            except (TypeError, ValueError):
-                vdc = 0
-            vdc = max(0, min(vdc, 20))
-            try:
-                max_pages = int(payload.get("max_pages") or 8)
-            except (TypeError, ValueError):
-                max_pages = 8
-            max_pages = max(1, min(max_pages, 20))
-
-            emit({"type": "start", "message": "开始只读抓取…"})
-            client = core.HttpClient(
-                base_url=core.API_BASE, token=token or None, cookie=cookie or None,
-                referer=ref.canonical_url, origin=f"{ref.scheme}://{ref.host}",
-                timeout=25.0, delay=0.03, max_retries=3,
-            )
-            inspector = core.Inspector(
-                ref, client, max_pages=max_pages,
-                enrich_users=bool(payload.get("enrich_users", True)),
-                readers_mode=readers,
-                version_detail_count=vdc,
-                include_extra_actions=bool(payload.get("include_extra_actions", True)),
-                group_stats=bool(payload.get("group_stats", False)),
-                group_members=bool(payload.get("group_members", False)),
-                enrich_workers=5,
-                progress=lambda msg: emit({"type": "progress", "message": msg}),
-            )
-            report = inspector.run()
-            inp = report.get("input") or {}
-            base = core.sanitize_filename(f"{inp.get('group')}_{inp.get('book')}_{inp.get('doc')}")
-            markdown = core.render_markdown(report, article_filename=f"{base}.article.md")
-            article_md = core.build_article_markdown(report)
-            emit({
-                "type": "result", "report": report, "markdown": markdown,
-                "article_markdown": article_md, "file_base": base,
-            })
-        except (core.YuqueError, ValueError) as e:
-            try:
-                emit({"type": "error", "message": str(e)})
-            except OSError:
-                pass
-        except core.HttpError as e:
-            try:
-                emit({"type": "error", "message": f"HTTP {e.status}: {e.message}"})
-            except OSError:
-                pass
+            core.run_inspect(payload, emit, enrich_workers=5)
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
-        except Exception as e:  # 服务端堆栈只打印到本机控制台，不含 Token/Cookie
-            traceback.print_exc()
-            try:
-                emit({"type": "error", "message": f"服务内部错误：{e}"})
-            except OSError:
-                pass
 
     # 只记录简短访问日志（方法/路径/状态），不含请求体与请求头
     def log_message(self, fmt: str, *args: Any) -> None:
