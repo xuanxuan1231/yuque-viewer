@@ -621,8 +621,8 @@ button {
 
 .status {
   display: flex;
-  align-items: center;
-  gap: 10px;
+  flex-direction: column;
+  gap: 8px;
   margin-top: 14px;
   padding: 10px 14px;
   border-radius: 10px;
@@ -632,9 +632,69 @@ button {
   line-height: 1.5;
 }
 
+.status-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
 .status-text {
+  flex: 1 1 auto;
   min-width: 0;
   overflow-wrap: anywhere;
+}
+
+.status-elapsed {
+  flex: none;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.72);
+  color: var(--accent-strong);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.status-log {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 138px;
+  padding-top: 7px;
+  border-top: 1px dashed rgba(11, 154, 99, 0.28);
+  overflow-y: auto;
+  overflow-x: hidden;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.status-log:empty {
+  display: none;
+}
+
+.status-log-row {
+  display: grid;
+  grid-template-columns: 42px minmax(0, 1fr);
+  gap: 8px;
+  align-items: start;
+  color: var(--ink-2);
+}
+
+.status-log-time {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.status-log-msg {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.status-log-row:last-child .status-log-msg {
+  color: var(--accent-strong);
+  font-weight: 600;
 }
 
 .alert {

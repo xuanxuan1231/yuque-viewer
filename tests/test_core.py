@@ -571,6 +571,14 @@ class TestHttpClientReadOnly(unittest.TestCase):
         self.assertEqual(text, html)
         self.assertEqual(mocked.call_args[0][0].get_method(), "GET")
 
+    def test_deadline_prevents_new_requests(self) -> None:
+        client = core.HttpClient(delay=0, max_retries=1, deadline=time.monotonic() - 1)
+        with mock.patch.object(core.urllib.request, "urlopen") as mocked:
+            with self.assertRaises(core.HttpError) as ctx:
+                client.get_json("/api/v2/test", label="超时预算")
+        self.assertEqual(mocked.call_count, 0)
+        self.assertIn("时间预算", ctx.exception.message)
+
 
 # ---------------------------------------------------------------------------
 # 用户合并、部门状态与资料补全
@@ -1258,6 +1266,57 @@ class TestThreadedFetch(unittest.TestCase):
         self.assertEqual(report["interactions"]["likes"]["fetched_count"], 1)
         self.assertFalse(report["meta"]["cookie_configured"])
 
+    def test_deadline_skips_remaining_enrichment_without_errors(self) -> None:
+        class NoNetworkClient:
+            token = FAKE_TOKEN
+            cookie = None
+
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def get_json(self, *args, **kwargs):
+                self.calls += 1
+                raise AssertionError("超过时间预算后不应再发请求")
+
+        ref = core.parse_article_url(SAMPLE_URL)
+        client = NoNetworkClient()
+        base = core.Inspector(
+            ref, client, enrich_users=True, enrich_workers=2,
+            deadline=time.monotonic() - 1,
+        )
+        base.register_user({"id": 1, "login": "alice", "name": "Alice"}, "web.comment.user", "评论者")
+        base.enrich_all_users()
+        self.assertEqual(client.calls, 0)
+        self.assertTrue(base.users[1]["enrich"]["profile"]["skipped"])
+        self.assertTrue(base.users[1]["enrich"]["organizations"]["skipped"])
+        self.assertTrue(base.users[1]["enrich"]["groups"]["skipped"])
+        cap = next(c for c in base.capabilities if c["label"] == core.ENRICH_ENDPOINTS[0][2])
+        self.assertFalse(cap["ok"])
+        self.assertIn("时间预算", cap["note"])
+        self.assertIn("时间上限", cap["message"])
+
+    def test_run_inspect_passes_time_budget_deadline(self) -> None:
+        captured = {}
+
+        class FakeInspector:
+            def __init__(self, ref, client, **kwargs):
+                captured["kwargs"] = kwargs
+                captured["client_deadline"] = client.deadline
+
+            def run(self):
+                return make_report()
+
+        events = []
+        t0 = time.monotonic()
+        with mock.patch.object(core, "Inspector", FakeInspector):
+            core.run_inspect({"url": SAMPLE_URL}, events.append, time_budget=10)
+        self.assertEqual([e["type"] for e in events], ["start", "result"])
+        deadline = captured["kwargs"]["deadline"]
+        self.assertIsNotNone(deadline)
+        self.assertGreaterEqual(deadline, t0 + 9)
+        self.assertLessEqual(deadline, time.monotonic() + 10.5)
+        self.assertEqual(captured["client_deadline"], deadline)
+
 
 # ---------------------------------------------------------------------------
 # Markdown 报告
@@ -1579,7 +1638,7 @@ class TestVercelDeployment(unittest.TestCase):
         self.assertEqual(rewrites["/static/style.css"], "/web/style.css")
         fn = cfg["functions"]["api/inspect.py"]
         self.assertEqual(fn["includeFiles"], "yuque_reader.py")
-        self.assertGreaterEqual(fn["maxDuration"], 30)
+        self.assertEqual(fn["maxDuration"], 300)
         ignore = (ROOT / ".vercelignore").read_text(encoding="utf-8")
         self.assertIn("out/", ignore)
         self.assertIn(".env", ignore)
@@ -1641,6 +1700,69 @@ class TestVercelDeployment(unittest.TestCase):
         self.assertIn("仅支持 *.yuque.com", events[0]["message"])
         self.assertNotIn(FAKE_TOKEN, raw)
         self.assertNotIn(FAKE_COOKIE, raw)
+
+    def test_wsgi_streams_progress_before_crawl_completes(self) -> None:
+        gate = threading.Event()
+        captured = {}
+
+        class FakeInspector:
+            def __init__(self, ref, client, **kwargs):
+                captured["deadline"] = kwargs.get("deadline")
+                captured["client_deadline"] = client.deadline
+                captured["progress"] = kwargs.get("progress")
+
+            def run(self):
+                captured["progress"]("实时进度：开始抓取")
+                # 模拟耗时抓取：在 gate 释放前不返回结果，验证浏览器此时已能收到进度
+                gate.wait(5)
+                return make_report()
+
+        payload = {"url": SAMPLE_URL, "token": FAKE_TOKEN, "cookie": FAKE_COOKIE}
+        status_headers = {}
+
+        def start_response(status, headers):
+            status_headers["status"] = status
+            status_headers["headers"] = dict(headers)
+
+        environ = {
+            "REQUEST_METHOD": "POST",
+            "CONTENT_LENGTH": str(len(json.dumps(payload).encode("utf-8"))),
+            "wsgi.input": io.BytesIO(json.dumps(payload).encode("utf-8")),
+        }
+        try:
+            with mock.patch.object(core, "Inspector", FakeInspector):
+                chunks = TestVercelDeployment.mod.app(environ, start_response)
+                it = iter(chunks)
+                first = next(it)
+                second = next(it)
+                self.assertTrue(status_headers["status"].startswith("200"))
+                self.assertNotIn("Content-Length", status_headers["headers"])
+                events_so_far = [json.loads(line) for line in (first + second).decode("utf-8").splitlines() if line.strip()]
+                self.assertEqual([e["type"] for e in events_so_far], ["start", "progress"])
+                self.assertEqual(events_so_far[1]["message"], "实时进度：开始抓取")
+                self.assertFalse(gate.is_set())
+                # 预算默认应为较长的 280 秒，而不是在测试期间提前截断
+                self.assertIsNotNone(captured["deadline"])
+                self.assertGreater(captured["deadline"], time.monotonic() + 200)
+                self.assertEqual(captured["client_deadline"], captured["deadline"])
+                gate.set()
+                rest = b"".join(it)
+        finally:
+            gate.set()
+        raw = (first + second + rest).decode("utf-8")
+        events = [json.loads(line) for line in raw.splitlines() if line.strip()]
+        self.assertEqual([e["type"] for e in events], ["start", "progress", "result"])
+        self.assertNotIn(FAKE_TOKEN, raw)
+        self.assertNotIn(FAKE_COOKIE, raw)
+
+    def test_time_budget_env_override(self) -> None:
+        mod = TestVercelDeployment.mod
+        with mock.patch.dict(os.environ, {mod._TIME_BUDGET_ENV: "12.5"}):
+            self.assertEqual(mod._time_budget_seconds(), 12.5)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(mod._time_budget_seconds(), 280.0)
+        with mock.patch.dict(os.environ, {mod._TIME_BUDGET_ENV: "bad"}):
+            self.assertEqual(mod._time_budget_seconds(), 280.0)
 
 
 if __name__ == "__main__":

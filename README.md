@@ -30,7 +30,7 @@ python web_server.py --port 9000
 
 1. 填写**文章链接**，例如 `https://pkuschool.yuque.com/tqpgmr/helloswx/myxlf`。
 2. 填写**语雀 Token**（密码框，可点眼睛图标临时显示）。不填 Token 也能抓取公开页面与 Web 只读接口，但正文 Markdown、阅读量、历史版本等官方 v2 数据会缺失。
-3. 点击**开始抓取**，等待流式进度完成。
+3. 点击**开始抓取**，页面状态栏会实时显示阶段进度、已用时间和最近几条进度记录（本地与 Vercel 部署均流式返回）。
 
 **高级选项**（一般保持默认即可）：
 
@@ -60,9 +60,10 @@ python web_server.py --port 9000
 部署结构：
 
 - 静态页面：`vercel.json` 把 `/`、`/static/style.css`、`/static/app.js` 重写到 `web/` 目录下的文件，并附加 CSP / 安全响应头。
-- 抓取接口：`api/inspect.py` 是 WSGI 形式的 Python Serverless Function（路由 `POST /api/inspect`），复用 `yuque_reader.run_inspect`，并且只读 GET 访问语雀；`vercel.json` 中通过 `includeFiles` 打包 `yuque_reader.py`，函数超时上限设为 60 秒。
+- 抓取接口：`api/inspect.py` 是 WSGI 形式的 Python Serverless Function（路由 `POST /api/inspect`），复用 `yuque_reader.run_inspect`，并且只读 GET 访问语雀；`vercel.json` 中通过 `includeFiles` 打包 `yuque_reader.py`，函数最长执行时间设为 **300 秒**（Vercel Fluid Compute Hobby 计划上限）。
+- 实时进度：Vercel 函数采用 WSGI 流式生成器 + 后台线程，边抓取边通过 NDJSON 推送 `start / progress / result / error` 事件，浏览器状态栏实时显示当前阶段、累计用时和最近进度日志；无需轮询，也不需要额外的数据库或队列。
 - 凭据与记录：Vercel 服务端不保存任何 Token / Cookie / 抓取记录；凭据只在当次函数请求内存中使用，抓取记录只存在访问者浏览器的 `localStorage`。
-- 耗时提示：Vercel 计划对函数执行时长有限制（Hobby 计划上限通常为 60 秒）；遇到超时可在页面取消勾选“补全用户资料”等耗时选项，或升级计划后调整 `vercel.json` 中的 `maxDuration`。Vercel 函数通常会缓冲响应，进度信息可能在抓取完成后一次性显示，但结果与导出不受影响。
+- 完整抓取与时间预算：默认函数时间预算为 **280 秒**（为报告生成和传输预留约 20 秒），正常规模（含 Cookie 读取读者明细与逐用户资料补全）会在时限内完整返回。若未来数据量异常大而接近 280 秒，服务端会停止剩余的可选用户资料请求并正常返回已抓取内容，报告和接口状态中会明确标注“因时间预算跳过”，不会静默丢失数据或直接 504 超时；可通过环境变量 `YUQUE_TIME_BUDGET_SECONDS` 调整预算（需与 `vercel.json` 中的 `maxDuration` 协调，例如 Pro 计划可提高到 600 以下）。如果部署后仍遇到 60 秒超时，请在 Vercel 项目 **Settings → Functions** 确认已启用 Fluid Compute（新项目默认启用）。
 
 ### 页面内容
 
@@ -171,14 +172,14 @@ python yuque_reader.py "https://pkuschool.yuque.com/tqpgmr/helloswx/myxlf"
 python -m unittest discover -s tests -v
 ```
 
-单元测试覆盖链接解析、`window.appData` 解析、正文资源提取、多部门合并与状态判定、组织内 profile（Cookie 模式）与站点域名校验、只读 HTTP 客户端、读者时间线 / 按读者聚合 / 截断标记、Markdown 报告生成（含读者逐次访问）、Web 静态 / 流式接口、Vercel 配置与 WSGI Serverless 入口，不访问外部网络。
+单元测试覆盖链接解析、`window.appData` 解析、正文资源提取、多部门合并与状态判定、组织内 profile（Cookie 模式）与站点域名校验、只读 HTTP 客户端、并发抓取与输出确定性、时间预算 / 截止点降级、读者时间线 / 按读者聚合 / 截断标记、Markdown 报告生成（含读者逐次访问）、Web 静态 / 流式接口、Vercel 配置与 WSGI 流式 Serverless 入口，不访问外部网络。
 
 ## 项目结构
 
 ```text
 yuque_reader.py          采集内核 + 报告生成 + CLI + run_inspect 共用事件流
 web_server.py            本地 Web 服务（流式 NDJSON）
-api/inspect.py           Vercel Python Serverless Function（WSGI，POST /api/inspect）
+api/inspect.py           Vercel Python Serverless Function（WSGI 流式 NDJSON，POST /api/inspect）
 vercel.json              Vercel 重写、函数配置与安全响应头
 .vercelignore            部署时排除 out/、.env、测试与缓存
 web/index.html           页面骨架

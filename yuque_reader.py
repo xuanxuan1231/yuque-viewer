@@ -499,6 +499,7 @@ class HttpClient:
         delay: float = 0.08,
         max_retries: int = 3,
         verbose: bool = False,
+        deadline: Optional[float] = None,
     ) -> None:
         self.base_url = (base_url or API_BASE).rstrip("/")
         token_val = re.sub(r"[\r\n]+", "", (token or "").strip())
@@ -517,6 +518,8 @@ class HttpClient:
         self.delay = max(0.0, float(delay))
         self.max_retries = max(1, int(max_retries))
         self.verbose = verbose
+        # 可选的总时间预算截止点（time.monotonic() 时间戳），用于 Vercel 等有函数时限的环境
+        self.deadline: Optional[float] = None if deadline is None else float(deadline)
         self.request_log: List[Dict[str, Any]] = []
         self._requests_started = 0
         # 多线程并发 GET 时保护请求计数、访问日志与请求起始节流
@@ -566,6 +569,11 @@ class HttpClient:
             return re.sub(r"\s+", " ", text)[:240]
         return f"HTTP {status}" if status else "请求失败"
 
+    def _remaining(self) -> Optional[float]:
+        if self.deadline is None:
+            return None
+        return self.deadline - time.monotonic()
+
     def _throttle(self) -> None:
         """全局请求起始节流：多线程时仍保持 delay 的最小请求间隔，避免并发突发触发限流。"""
         if self.delay <= 0:
@@ -599,14 +607,22 @@ class HttpClient:
     def _request(self, url: str, *, label: str, auth: bool = True, accept: Optional[str] = None) -> Tuple[bytes, int]:
         last_err: Optional[HttpError] = None
         for attempt in range(1, self.max_retries + 1):
+            rem = self._remaining()
+            if rem is not None and rem <= 0:
+                raise last_err or HttpError(None, "超过抓取时间预算，已放弃请求", url)
             self._throttle()
+            rem = self._remaining()
+            if rem is not None and rem <= 0:
+                raise last_err or HttpError(None, "超过抓取时间预算，已放弃请求", url)
             with self._lock:
                 self._requests_started += 1
             headers = self._headers(auth=auth, accept=accept)
             # 只构造 GET 请求：不传 data，不设置 method 为其它值
             req = urllib.request.Request(url, headers=headers)
+            # 有时限时把单次超时也限制在剩余预算内，避免单个请求拖过截止点
+            req_timeout = self.timeout if rem is None else max(0.5, min(self.timeout, rem))
             try:
-                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                with urllib.request.urlopen(req, timeout=req_timeout) as resp:
                     body = resp.read()
                     status = int(getattr(resp, "status", 200) or 200)
                 self._log(label, url, status, True, len(body), None)
@@ -621,7 +637,7 @@ class HttpClient:
                     msg = self._extract_error(body, status)
                     self._log(label, url, status, False, len(body), msg)
                     if status in (429, 500, 502, 503, 504) and attempt < self.max_retries:
-                        wait = min(4.0 * attempt, 12.0)
+                        wait = max(min(4.0 * attempt, 12.0), self.delay)
                         ra = None
                         try:
                             ra = e.headers.get("Retry-After") if e.headers else None
@@ -629,7 +645,10 @@ class HttpClient:
                             ra = None
                         if ra and str(ra).strip().isdigit():
                             wait = min(float(str(ra).strip()), 20.0)
-                        time.sleep(max(wait, self.delay))
+                        rem = self._remaining()
+                        if rem is not None and wait >= rem:
+                            raise HttpError(status, msg, url)
+                        time.sleep(wait)
                         last_err = HttpError(status, msg, url)
                         continue
                     raise HttpError(status, msg, url)
@@ -645,7 +664,11 @@ class HttpClient:
                 msg = f"网络错误：{reason}"
                 self._log(label, url, None, False, 0, msg)
                 if attempt < self.max_retries:
-                    time.sleep(min(1.5 * attempt, 5.0))
+                    wait = min(1.5 * attempt, 5.0)
+                    rem = self._remaining()
+                    if rem is not None and wait >= rem:
+                        raise HttpError(None, msg, url)
+                    time.sleep(wait)
                     last_err = HttpError(None, msg, url)
                     continue
                 raise HttpError(None, msg, url)
@@ -693,6 +716,7 @@ class InspectorBase:
         group_members: bool = False,
         enrich_workers: int = 4,
         workers: int = 4,
+        deadline: Optional[float] = None,
         progress: Optional[Any] = None,
     ) -> None:
         self.ref = ref
@@ -706,6 +730,8 @@ class InspectorBase:
         self.group_members = bool(group_members)
         self.enrich_workers = max(1, int(enrich_workers))
         self.workers = max(1, int(workers))
+        # 可选总时间预算截止点（time.monotonic() 时间戳）：临近/超过后跳过剩余可选的用户资料请求
+        self.deadline: Optional[float] = None if deadline is None else float(deadline)
         self.progress_cb = progress
         # 组织空间站点（如 https://pkuschool.yuque.com），由 run() 从公开页面元数据解析
         self.org_host: Optional[str] = None
@@ -731,6 +757,9 @@ class InspectorBase:
 
         self.client.referer = ref.canonical_url
         self.client.origin = f"{ref.scheme}://{ref.host}"
+
+    def _deadline_exceeded(self) -> bool:
+        return self.deadline is not None and time.monotonic() >= self.deadline
 
     # ---- 进度通知 ----
     def emit(self, message: str) -> None:
@@ -938,7 +967,14 @@ class InspectorBase:
     def _enrich_one_user(self, uid: int, org_base: Optional[str]) -> Dict[str, Dict[str, Any]]:
         """单个用户的资料补全（只读 GET）；返回 {key: state}，供顺序/并发两种模式复用。"""
         out: Dict[str, Dict[str, Any]] = {}
+
+        def skipped() -> Dict[str, Any]:
+            return {"ok": False, "status": None, "message": "超过抓取时间预算，未查询", "skipped": True}
+
         for key, tmpl, label in ENRICH_ENDPOINTS:
+            if self._deadline_exceeded():
+                out[key] = skipped()
+                continue
             path = tmpl.format(uid=uid)
             try:
                 j = self.client.get_json(path, label=f"{label} · user {uid}")
@@ -948,15 +984,18 @@ class InspectorBase:
             except Exception as e:  # 防御性：任何异常都降级为单个用户字段缺失
                 out[key] = {"ok": False, "status": None, "message": str(e)}
         if org_base:
-            url = f"{org_base}/api/users/{uid}/profile"
-            try:
-                # auth=False：只携带 Cookie，不携带 Token；组织内资料（departments）只取决于登录会话
-                j = self.client.get_json(url, label=f"{ORG_PROFILE_LABEL} · user {uid}", auth=False)
-                out[ORG_PROFILE_KEY] = {"ok": True, "data": unwrap(j)}
-            except HttpError as e:
-                out[ORG_PROFILE_KEY] = {"ok": False, "status": e.status, "message": e.message}
-            except Exception as e:
-                out[ORG_PROFILE_KEY] = {"ok": False, "status": None, "message": str(e)}
+            if self._deadline_exceeded():
+                out[ORG_PROFILE_KEY] = skipped()
+            else:
+                url = f"{org_base}/api/users/{uid}/profile"
+                try:
+                    # auth=False：只携带 Cookie，不携带 Token；组织内资料（departments）只取决于登录会话
+                    j = self.client.get_json(url, label=f"{ORG_PROFILE_LABEL} · user {uid}", auth=False)
+                    out[ORG_PROFILE_KEY] = {"ok": True, "data": unwrap(j)}
+                except HttpError as e:
+                    out[ORG_PROFILE_KEY] = {"ok": False, "status": e.status, "message": e.message}
+                except Exception as e:
+                    out[ORG_PROFILE_KEY] = {"ok": False, "status": None, "message": str(e)}
         return out
 
     def enrich_all_users(self) -> None:
@@ -981,16 +1020,23 @@ class InspectorBase:
             return
         keys = [k for k, _, _ in ENRICH_ENDPOINTS] + ([ORG_PROFILE_KEY] if org_base else [])
         stats: Dict[str, Dict[str, Any]] = {
-            k: {"ok": 0, "fail": 0, "status": None, "message": None, "errors": {}, "empty": 0} for k in keys
+            k: {"ok": 0, "fail": 0, "skipped": 0, "status": None, "message": None, "errors": {}, "empty": 0} for k in keys
         }
         scope = "组织内部门/职位/所在地/组织/团队" if org_base else "公开资料（部门/职位/所在地/组织/团队）"
         self.emit(f"补全 {total} 位用户的{scope}…")
+        skipped_notice = False
 
         def record(uid: int, results: Dict[str, Dict[str, Any]]) -> None:
+            nonlocal skipped_notice
             self.users[uid].setdefault("enrich", {}).update(results)
+            if not skipped_notice and any(state.get("skipped") for state in results.values()):
+                skipped_notice = True
+                self.emit("已接近函数时间上限，跳过剩余用户资料补全并生成报告…")
             for key, state in results.items():
                 s = stats[key]
-                if state.get("ok"):
+                if state.get("skipped"):
+                    s["skipped"] += 1
+                elif state.get("ok"):
                     s["ok"] += 1
                     if key == ORG_PROFILE_KEY and not org_profile_has_fields(state.get("data")):
                         s["empty"] += 1
@@ -1028,40 +1074,56 @@ class InspectorBase:
         for key, tmpl, label in ENRICH_ENDPOINTS:
             s = stats[key]
             calls = s["ok"] + s["fail"]
+            skipped = s["skipped"]
+            note = f"按用户 ID 逐个查询（共 {calls} 次）：成功 {s['ok']}，失败 {s['fail']}"
+            if skipped:
+                note += f"，因时间预算跳过 {skipped} 次"
             cap = {
                 "label": label, "method": "GET", "path": tmpl, "query": {},
-                "ok": s["ok"] > 0 and s["fail"] == 0,
+                "ok": s["ok"] > 0 and s["fail"] == 0 and skipped == 0,
                 "http_status": 200 if s["ok"] > 0 else s["status"],
                 "message": s["message"] if s["fail"] and not s["ok"] else None,
                 "count": s["ok"],
-                "note": f"按用户 ID 逐个查询（共 {calls} 次）：成功 {s['ok']}，失败 {s['fail']}",
+                "note": note,
                 "hint": None,
             }
             if s["fail"] and s["ok"]:
                 cap["hint"] = f"部分用户查询失败 {s['errors']}，详见各用户 enrichment_errors。"
             elif s["fail"] and not s["ok"]:
                 cap["hint"] = self._error_hint(tmpl, HttpError(s["status"], s["message"] or ""))
+            elif skipped:
+                cap["message"] = f"已接近函数时间上限，跳过 {skipped} 次用户资料查询"
+                cap["hint"] = "Vercel 函数有执行时长上限；可重试、取消勾选“补全用户资料”，或提高 maxDuration / 时间预算。"
             self._record_capability(cap)
         if org_base:
             s = stats[ORG_PROFILE_KEY]
             calls = s["ok"] + s["fail"]
+            skipped = s["skipped"]
+            note = f"需登录 Cookie；按用户 ID 逐个查询（共 {calls} 次）：成功 {s['ok']}，失败 {s['fail']}"
+            if skipped:
+                note += f"，因时间预算跳过 {skipped} 次"
             cap = {
                 "label": ORG_PROFILE_LABEL, "method": "GET",
                 "path": f"{org_base}/api/users/{{uid}}/profile", "query": {},
-                "ok": s["ok"] > 0 and s["fail"] == 0,
+                "ok": s["ok"] > 0 and s["fail"] == 0 and skipped == 0,
                 "http_status": 200 if s["ok"] > 0 else s["status"],
                 "message": s["message"] if s["fail"] and not s["ok"] else None,
                 "count": s["ok"],
-                "note": f"需登录 Cookie；按用户 ID 逐个查询（共 {calls} 次）：成功 {s['ok']}，失败 {s['fail']}",
+                "note": note,
                 "hint": None,
             }
             if s["fail"] and s["ok"]:
                 cap["hint"] = f"部分用户组织内资料查询失败 {s['errors']}，详见各用户 enrichment_errors。"
             elif s["fail"] and not s["ok"]:
                 cap["hint"] = self._error_hint("/api/users/{uid}/profile", HttpError(s["status"], s["message"] or ""))
+            elif skipped:
+                cap["message"] = f"已接近函数时间上限，跳过 {skipped} 次组织内资料查询"
+                cap["hint"] = "Vercel 函数有执行时长上限；可重试、取消勾选“补全用户资料”，或提高 maxDuration / 时间预算。"
             elif s["ok"] and s["empty"] == s["ok"]:
                 cap["hint"] = "接口均返回 HTTP 200，但没有任何用户返回组织字段：Cookie 可能已失效/未登录，或这些用户都不属于当前组织。"
             elif s["empty"]:
+                cap["note"] += f"；其中 {s['empty']} 位未返回组织字段（可能非本组织成员）"
+            if skipped and s["empty"] and not (s["fail"] and not s["ok"]):
                 cap["note"] += f"；其中 {s['empty']} 位未返回组织字段（可能非本组织成员）"
             self._record_capability(cap)
         elif not getattr(self.client, "cookie", None):
@@ -2772,12 +2834,29 @@ def render_markdown(rep: Dict[str, Any], article_filename: Optional[str] = None)
 # Web / Serverless 共用的抓取事件流（NDJSON 的每条事件）
 # ---------------------------------------------------------------------------
 
-def run_inspect(payload: Dict[str, Any], emit: Any, *, enrich_workers: int = 5, workers: int = 4) -> None:
+def run_inspect(
+    payload: Dict[str, Any],
+    emit: Any,
+    *,
+    enrich_workers: int = 5,
+    workers: int = 4,
+    time_budget: Optional[float] = None,
+) -> None:
     """执行一次只读抓取并通过 emit 回调发送事件：start / progress / result / error。
 
     本地 web_server.py 与 Vercel 函数 api/inspect.py 共用本函数。
     Token / Cookie 只进入本次请求的 HttpClient 内存，不写入事件、报告或日志。
+    time_budget：可选的总耗时预算（秒）。临近/超过后跳过剩余的逐用户资料补全与
+    可选请求，提前生成并返回当前已抓取到的报告，避免 Serverless 函数被平台超时中止。
     """
+    deadline: Optional[float] = None
+    if time_budget is not None:
+        try:
+            budget_val = float(time_budget)
+        except (TypeError, ValueError):
+            budget_val = 0.0
+        if budget_val > 0:
+            deadline = time.monotonic() + budget_val
     try:
         url = str(payload.get("url") or "").strip()
         token = str(payload.get("token") or "").strip()
@@ -2802,6 +2881,7 @@ def run_inspect(payload: Dict[str, Any], emit: Any, *, enrich_workers: int = 5, 
             base_url=API_BASE, token=token or None, cookie=cookie or None,
             referer=ref.canonical_url, origin=f"{ref.scheme}://{ref.host}",
             timeout=25.0, delay=0.03, max_retries=3,
+            deadline=deadline,
         )
         inspector = Inspector(
             ref, client, max_pages=max_pages,
@@ -2813,6 +2893,7 @@ def run_inspect(payload: Dict[str, Any], emit: Any, *, enrich_workers: int = 5, 
             group_members=bool(payload.get("group_members", False)),
             enrich_workers=max(1, int(enrich_workers)),
             workers=max(1, min(int(workers), 8)),
+            deadline=deadline,
             progress=lambda msg: emit({"type": "progress", "message": msg}),
         )
         report = inspector.run()

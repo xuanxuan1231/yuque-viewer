@@ -3,7 +3,7 @@
   "version": 2,
   "functions": {
     "api/inspect.py": {
-      "maxDuration": 60,
+      "maxDuration": 300,
       "includeFiles": "yuque_reader.py"
     }
   },

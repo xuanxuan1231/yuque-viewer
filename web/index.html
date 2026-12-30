@@ -96,8 +96,12 @@
       </form>
 
       <div class="status" id="status" hidden aria-live="polite">
-        <span class="spinner" aria-hidden="true"></span>
-        <span class="status-text" id="status-text">正在抓取…</span>
+        <div class="status-head">
+          <span class="spinner" aria-hidden="true"></span>
+          <span class="status-text" id="status-text">正在抓取…</span>
+          <span class="status-elapsed" id="status-elapsed" title="已用时间">0s</span>
+        </div>
+        <div class="status-log" id="status-log" aria-label="实时抓取进度"></div>
       </div>
       <div class="alert" id="error-box" role="alert" hidden></div>
     </section>

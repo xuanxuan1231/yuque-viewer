@@ -2356,6 +2356,8 @@
     submitLabel: $('#submit-label'),
     status: $('#status'),
     statusText: $('#status-text'),
+    statusElapsed: $('#status-elapsed'),
+    statusLog: $('#status-log'),
     error: $('#error-box'),
     intro: $('#intro'),
     result: $('#result'),
@@ -2377,6 +2379,59 @@
   };
 
   let running = false;
+  let statusTimer = null;
+  let statusStartedAt = 0;
+  let lastStatusMessage = '';
+  const STATUS_LOG_LIMIT = 8;
+
+  function fmtElapsed(ms) {
+    const total = Math.max(0, Math.floor(ms / 1000));
+    if (total < 60) return total + 's';
+    const m = Math.floor(total / 60);
+    const s = total % 60;
+    return m + 'm' + (s < 10 ? '0' : '') + s + 's';
+  }
+
+  function stopStatusTimer() {
+    if (statusTimer !== null) {
+      clearInterval(statusTimer);
+      statusTimer = null;
+    }
+  }
+
+  function resetStatus() {
+    stopStatusTimer();
+    statusStartedAt = Date.now();
+    lastStatusMessage = '';
+    if (ui.statusElapsed) ui.statusElapsed.textContent = '0s';
+    if (ui.statusLog) ui.statusLog.textContent = '';
+    statusTimer = setInterval(() => {
+      if (!running || !ui.statusElapsed) return;
+      ui.statusElapsed.textContent = fmtElapsed(Date.now() - statusStartedAt);
+    }, 250);
+  }
+
+  function pushStatusLog(message) {
+    if (!message) return;
+    if (ui.statusText) ui.statusText.textContent = message;
+    if (message === lastStatusMessage) return;
+    lastStatusMessage = message;
+    if (!ui.statusLog) return;
+    const row = document.createElement('div');
+    row.className = 'status-log-row';
+    const t = document.createElement('span');
+    t.className = 'status-log-time';
+    t.textContent = fmtElapsed(Date.now() - statusStartedAt);
+    const m = document.createElement('span');
+    m.className = 'status-log-msg';
+    m.textContent = message;
+    row.append(t, m);
+    ui.statusLog.append(row);
+    while (ui.statusLog.children.length > STATUS_LOG_LIMIT) {
+      ui.statusLog.removeChild(ui.statusLog.firstElementChild);
+    }
+    ui.statusLog.scrollTop = ui.statusLog.scrollHeight;
+  }
 
   function setBusy(busy) {
     running = busy;
@@ -2384,7 +2439,10 @@
     ui.submit.classList.toggle('loading', busy);
     ui.submitLabel.textContent = busy ? '抓取中…' : '开始抓取';
     ui.status.hidden = !busy;
-    if (!busy) ui.statusText.textContent = '';
+    if (!busy) {
+      stopStatusTimer();
+      ui.statusText.textContent = '';
+    }
   }
 
   function showError(message) {
@@ -2464,7 +2522,8 @@
 
     const submittedUrl = url;
     setBusy(true);
-    ui.statusText.textContent = '正在连接服务…';
+    resetStatus();
+    pushStatusLog('正在连接服务…');
     let gotResult = false;
     let streamError = '';
     persistCreds(false);
@@ -2479,6 +2538,9 @@
       if (!res.ok) {
         let detail = '';
         try { detail = (await res.text()).slice(0, 300); } catch (err) { /* 忽略 */ }
+        if (res.status === 504) {
+          throw new Error('服务返回 HTTP 504：Vercel 函数执行超时，未能在函数时限内完成。请稍后重试，或在高级选项中取消勾选“补全用户资料”。');
+        }
         throw new Error('服务返回 HTTP ' + res.status + (detail ? '：' + detail : ''));
       }
       if (!res.body) throw new Error('当前浏览器不支持流式读取响应，请更换现代浏览器。');
@@ -2492,7 +2554,7 @@
         let msg;
         try { msg = JSON.parse(text); } catch (err) { return; }
         if (msg.type === 'progress' || msg.type === 'start') {
-          if (msg.message) ui.statusText.textContent = msg.message;
+          if (msg.message) pushStatusLog(msg.message);
         } else if (msg.type === 'result') {
           gotResult = true;
           handlePayload(msg, submittedUrl);
