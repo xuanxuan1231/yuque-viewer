@@ -97,7 +97,6 @@ def _stream_inspect(payload: Dict[str, Any], start_response: Callable) -> Iterab
             core.run_inspect(
                 payload,
                 emit,
-                enrich_workers=5,
                 time_budget=_time_budget_seconds(),
             )
         except Exception as e:  # 最后一道兜底；不输出请求体与凭据

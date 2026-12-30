@@ -146,7 +146,7 @@ class Handler(BaseHTTPRequestHandler):
             self._emit(obj)
 
         try:
-            core.run_inspect(payload, emit, enrich_workers=5)
+            core.run_inspect(payload, emit)
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
 

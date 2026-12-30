@@ -16,9 +16,11 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import re
+import ssl
 import sys
 import threading
 import time
@@ -39,6 +41,11 @@ API_BASE = "https://www.yuque.com"
 TOKEN_ENV = "YUQUE_TOKEN"
 COOKIE_ENV = "YUQUE_COOKIE"
 BEIJING_TZ = timezone(timedelta(hours=8))
+# 逐用户资料补全默认并发数（纯 IO 等待；读取 1000+ 位读者时显著缩短耗时）
+DEFAULT_ENRICH_WORKERS = 24
+# 全局最小请求间隔（秒）：并发请求共享此节流；遇到 429 会自动放慢并暂停
+DEFAULT_REQUEST_DELAY = 0.012
+MAX_ENRICH_WORKERS = 64
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -485,8 +492,29 @@ class HttpError(Exception):
         super().__init__(f"HTTP {status}: {self.message}" if status else self.message)
 
 
+class _HTTPStatusError(Exception):
+    """内部使用：统一封装非 2xx 响应（兼容 urllib HTTPError 与 http.client 响应）。"""
+
+    def __init__(self, code: int, headers: Any, body: bytes, url: str = "") -> None:
+        self.code = int(code)
+        self.headers = headers
+        self._body = body or b""
+        self.url = url
+        super().__init__(f"HTTP {self.code}")
+
+    def read(self) -> bytes:
+        return self._body
+
+    def close(self) -> None:
+        return None
+
+
 class HttpClient:
-    """只提供 GET 请求的 HTTP 客户端；不实现 POST/PUT/PATCH/DELETE。"""
+    """只提供 GET 请求的 HTTP 客户端；不实现 POST/PUT/PATCH/DELETE。
+
+    对 `/api/` JSON 接口按线程复用 HTTP(S) 长连接（keep-alive），避免逐请求 TLS 握手；
+    未使用代理时自动启用，使用系统/环境代理或非 API 页面时回退 urllib。
+    """
 
     def __init__(
         self,
@@ -500,6 +528,7 @@ class HttpClient:
         max_retries: int = 3,
         verbose: bool = False,
         deadline: Optional[float] = None,
+        keepalive: bool = True,
     ) -> None:
         self.base_url = (base_url or API_BASE).rstrip("/")
         token_val = re.sub(r"[\r\n]+", "", (token or "").strip())
@@ -518,6 +547,7 @@ class HttpClient:
         self.delay = max(0.0, float(delay))
         self.max_retries = max(1, int(max_retries))
         self.verbose = verbose
+        self.keepalive = bool(keepalive)
         # 可选的总时间预算截止点（time.monotonic() 时间戳），用于 Vercel 等有函数时限的环境
         self.deadline: Optional[float] = None if deadline is None else float(deadline)
         self.request_log: List[Dict[str, Any]] = []
@@ -525,6 +555,12 @@ class HttpClient:
         # 多线程并发 GET 时保护请求计数、访问日志与请求起始节流
         self._lock = threading.Lock()
         self._next_request_at = 0.0
+        # 线程本地长连接池（key = (scheme, host, port)），避免跨线程共享 socket
+        self._thread_local = threading.local()
+        self._ssl_ctx: Optional[ssl.SSLContext] = None
+        self._ssl_lock = threading.Lock()
+        self._proxy_checked = False
+        self._proxy_map: Dict[str, str] = {}
 
     def _headers(self, auth: bool = True, accept: Optional[str] = None) -> Dict[str, str]:
         h = {
@@ -604,6 +640,148 @@ class HttpClient:
                 except Exception:
                     pass
 
+    def _get_ssl_context(self) -> ssl.SSLContext:
+        with self._ssl_lock:
+            if self._ssl_ctx is None:
+                self._ssl_ctx = ssl.create_default_context()
+            return self._ssl_ctx
+
+    def _new_connection(self, scheme: str, host: str, port: int, timeout: float) -> Any:
+        if scheme == "https":
+            return http.client.HTTPSConnection(host, port, timeout=timeout, context=self._get_ssl_context())
+        return http.client.HTTPConnection(host, port, timeout=timeout)
+
+    def _has_proxy_for(self, scheme: str, host: str) -> bool:
+        if not self._proxy_checked:
+            try:
+                self._proxy_map = dict(urllib.request.getproxies() or {})
+            except Exception:
+                self._proxy_map = {}
+            self._proxy_checked = True
+        if not self._proxy_map:
+            return False
+        try:
+            if host and urllib.request.proxy_bypass(host):
+                return False
+        except Exception:
+            pass
+        return bool(self._proxy_map.get(scheme) or self._proxy_map.get("all"))
+
+    def _thread_conns(self) -> Dict[Tuple[str, str, int], Any]:
+        conns = getattr(self._thread_local, "conns", None)
+        if conns is None:
+            conns = {}
+            self._thread_local.conns = conns
+        return conns
+
+    def _drop_conn(self, key: Tuple[str, str, int]) -> None:
+        conn = self._thread_conns().pop(key, None)
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _urllib_get(self, url: str, headers: Dict[str, str], timeout: float) -> Tuple[int, bytes]:
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                body = resp.read()
+                status = int(getattr(resp, "status", 200) or 200)
+                return status, body
+        except urllib.error.HTTPError as e:
+            try:
+                body = e.read()
+            except Exception:
+                body = b""
+            try:
+                close = getattr(e, "close", None)
+                if callable(close):
+                    close()
+            except Exception:
+                pass
+            hdrs = getattr(e, "headers", None)
+            if hdrs is None:
+                hdrs = getattr(e, "hdrs", None)
+            raise _HTTPStatusError(int(e.code), hdrs, body, url)
+
+    def _keepalive_get(self, parts: Any, headers: Dict[str, str], timeout: float) -> Optional[Tuple[int, bytes]]:
+        scheme = parts.scheme
+        host = parts.hostname or ""
+        port = parts.port or (443 if scheme == "https" else 80)
+        path = parts.path or "/"
+        if parts.query:
+            path += "?" + parts.query
+        key = (scheme, host, port)
+        conns = self._thread_conns()
+        last_exc: Optional[BaseException] = None
+        for fresh_try in range(2):
+            conn = conns.get(key)
+            reused = conn is not None and getattr(conn, "sock", None) is not None
+            if conn is None:
+                conn = self._new_connection(scheme, host, port, timeout)
+                conns[key] = conn
+            try:
+                try:
+                    conn.timeout = timeout
+                    if getattr(conn, "sock", None) is not None:
+                        conn.sock.settimeout(timeout)
+                except Exception:
+                    pass
+                # 只发送 GET，不传请求体
+                conn.request("GET", path, headers=headers)
+                resp = conn.getresponse()
+                status = int(resp.status)
+                resp_headers = resp.headers
+                body = resp.read()
+                if bool(getattr(resp, "will_close", False)):
+                    self._drop_conn(key)
+                if 300 <= status < 400:
+                    # 重定向交给 urllib 处理，避免与既有行为不一致
+                    self._drop_conn(key)
+                    return None
+                if status >= 400:
+                    raise _HTTPStatusError(status, resp_headers, body, parts.geturl())
+                return status, body
+            except _HTTPStatusError:
+                raise
+            except (http.client.HTTPException, OSError) as e:
+                # 复用的长连接可能已被对端关闭：丢弃并立即用新连接重试一次
+                self._drop_conn(key)
+                last_exc = e
+                if reused and fresh_try == 0:
+                    if self.deadline is not None:
+                        rem = self._remaining()
+                        if rem is not None and rem <= 0.2:
+                            raise
+                        if rem is not None:
+                            timeout = max(0.5, min(self.timeout, rem))
+                    continue
+                raise
+        if last_exc is not None:
+            raise last_exc
+        return None
+
+    def _open_url(self, url: str, headers: Dict[str, str], timeout: float) -> Tuple[int, bytes]:
+        parts = urllib.parse.urlsplit(url)
+        if (
+            self.keepalive
+            and parts.scheme in ("http", "https")
+            and parts.path.startswith("/api/")
+            and not self._has_proxy_for(parts.scheme, parts.hostname or "")
+        ):
+            result = self._keepalive_get(parts, headers, timeout)
+            if result is not None:
+                return result
+        return self._urllib_get(url, headers, timeout)
+
+    def _on_rate_limited(self, wait: float) -> None:
+        """429 时全局暂停并发请求并适当放慢后续请求间隔，避免其它线程继续撞限流。"""
+        with self._lock:
+            now = time.monotonic()
+            self._next_request_at = max(self._next_request_at, now + max(0.0, wait))
+            self.delay = min(max(self.delay * 1.5, 0.02), 0.25)
+
     def _request(self, url: str, *, label: str, auth: bool = True, accept: Optional[str] = None) -> Tuple[bytes, int]:
         last_err: Optional[HttpError] = None
         for attempt in range(1, self.max_retries + 1):
@@ -617,49 +795,40 @@ class HttpClient:
             with self._lock:
                 self._requests_started += 1
             headers = self._headers(auth=auth, accept=accept)
-            # 只构造 GET 请求：不传 data，不设置 method 为其它值
-            req = urllib.request.Request(url, headers=headers)
             # 有时限时把单次超时也限制在剩余预算内，避免单个请求拖过截止点
             req_timeout = self.timeout if rem is None else max(0.5, min(self.timeout, rem))
             try:
-                with urllib.request.urlopen(req, timeout=req_timeout) as resp:
-                    body = resp.read()
-                    status = int(getattr(resp, "status", 200) or 200)
+                status, body = self._open_url(url, headers, req_timeout)
                 self._log(label, url, status, True, len(body), None)
                 return body, status
-            except urllib.error.HTTPError as e:
-                try:
-                    status = int(e.code)
-                    try:
-                        body = e.read()
-                    except Exception:
-                        body = b""
-                    msg = self._extract_error(body, status)
-                    self._log(label, url, status, False, len(body), msg)
-                    if status in (429, 500, 502, 503, 504) and attempt < self.max_retries:
+            except _HTTPStatusError as e:
+                status = int(e.code)
+                body = e.read()
+                msg = self._extract_error(body, status)
+                self._log(label, url, status, False, len(body), msg)
+                e.close()
+                if status in (429, 500, 502, 503, 504) and attempt < self.max_retries:
+                    if status == 429:
+                        wait = min(3.0 * attempt, 10.0)
+                    else:
                         wait = max(min(4.0 * attempt, 12.0), self.delay)
+                    ra = None
+                    try:
+                        ra = e.headers.get("Retry-After") if e.headers else None
+                    except Exception:
                         ra = None
-                        try:
-                            ra = e.headers.get("Retry-After") if e.headers else None
-                        except Exception:
-                            ra = None
-                        if ra and str(ra).strip().isdigit():
-                            wait = min(float(str(ra).strip()), 20.0)
-                        rem = self._remaining()
-                        if rem is not None and wait >= rem:
-                            raise HttpError(status, msg, url)
-                        time.sleep(wait)
-                        last_err = HttpError(status, msg, url)
-                        continue
-                    raise HttpError(status, msg, url)
-                finally:
-                    close = getattr(e, "close", None)
-                    if callable(close):
-                        try:
-                            close()
-                        except Exception:
-                            pass
-            except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
+                    if ra and str(ra).strip().isdigit():
+                        wait = min(float(str(ra).strip()), 20.0)
+                    if status == 429:
+                        self._on_rate_limited(wait)
+                    rem = self._remaining()
+                    if rem is not None and wait >= rem:
+                        raise HttpError(status, msg, url)
+                    time.sleep(wait)
+                    last_err = HttpError(status, msg, url)
+                    continue
+                raise HttpError(status, msg, url)
+            except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, http.client.HTTPException) as e:
                 reason = getattr(e, "reason", e)
                 msg = f"网络错误：{reason}"
                 self._log(label, url, None, False, 0, msg)
@@ -714,7 +883,7 @@ class InspectorBase:
         include_extra_actions: bool = True,
         group_stats: bool = False,
         group_members: bool = False,
-        enrich_workers: int = 4,
+        enrich_workers: int = DEFAULT_ENRICH_WORKERS,
         workers: int = 4,
         deadline: Optional[float] = None,
         progress: Optional[Any] = None,
@@ -728,8 +897,8 @@ class InspectorBase:
         self.include_extra_actions = bool(include_extra_actions)
         self.group_stats = bool(group_stats)
         self.group_members = bool(group_members)
-        self.enrich_workers = max(1, int(enrich_workers))
-        self.workers = max(1, int(workers))
+        self.enrich_workers = max(1, min(int(enrich_workers), MAX_ENRICH_WORKERS))
+        self.workers = max(1, min(int(workers), MAX_ENRICH_WORKERS))
         # 可选总时间预算截止点（time.monotonic() 时间戳）：临近/超过后跳过剩余可选的用户资料请求
         self.deadline: Optional[float] = None if deadline is None else float(deadline)
         self.progress_cb = progress
@@ -1023,7 +1192,9 @@ class InspectorBase:
             k: {"ok": 0, "fail": 0, "skipped": 0, "status": None, "message": None, "errors": {}, "empty": 0} for k in keys
         }
         scope = "组织内部门/职位/所在地/组织/团队" if org_base else "公开资料（部门/职位/所在地/组织/团队）"
-        self.emit(f"补全 {total} 位用户的{scope}…")
+        uids = sorted(self.users)
+        workers = max(1, min(self.enrich_workers, total))
+        self.emit(f"补全 {total} 位用户的{scope}（{workers} 路并发只读 GET）…")
         skipped_notice = False
 
         def record(uid: int, results: Dict[str, Dict[str, Any]]) -> None:
@@ -1048,18 +1219,35 @@ class InspectorBase:
                         s["status"] = state.get("status")
                         s["message"] = state.get("message")
 
-        uids = sorted(self.users)
-        workers = max(1, min(self.enrich_workers, total))
+        started = time.monotonic()
+        last_emit = started
+
+        def report(done: int) -> None:
+            nonlocal last_emit
+            now = time.monotonic()
+            if done < total and now - last_emit < 0.8:
+                return
+            last_emit = now
+            elapsed = max(0.001, now - started)
+            pct = int(done * 100 / total)
+            rate = done / elapsed
+            rate_text = f"{rate:.1f}" if rate < 10 else f"{rate:.0f}"
+            msg = f"补全用户资料 {done}/{total}（{pct}%）· {rate_text} 人/秒"
+            if done < total and rate > 0:
+                remain = (total - done) / rate
+                if remain >= 1:
+                    msg += f" · 预计剩余 {int(round(remain))}s"
+            self.emit(msg + " …")
+
         done = 0
         if workers <= 1:
             for uid in uids:
                 record(uid, self._enrich_one_user(uid, org_base))
                 done += 1
-                if done % 5 == 0 or done == total:
-                    self.emit(f"补全用户资料 {done}/{total} …")
+                report(done)
         else:
-            # 只读 GET 并发补全（默认 4 路），显著缩短涉及用户较多（含读者明细）时的等待时间
-            with ThreadPoolExecutor(max_workers=workers) as pool:
+            # 只读 GET 并发补全（默认 24 路 + HTTP 长连接复用），显著缩短 1000+ 用户的等待时间
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="yuque-enrich") as pool:
                 future_map = {pool.submit(self._enrich_one_user, uid, org_base): uid for uid in uids}
                 for fut in as_completed(future_map):
                     uid = future_map[fut]
@@ -1069,8 +1257,7 @@ class InspectorBase:
                         results = {k: {"ok": False, "status": None, "message": str(e)} for k in keys}
                     record(uid, results)
                     done += 1
-                    if done % 5 == 0 or done == total:
-                        self.emit(f"补全用户资料 {done}/{total} …")
+                    report(done)
         for key, tmpl, label in ENRICH_ENDPOINTS:
             s = stats[key]
             calls = s["ok"] + s["fail"]
@@ -2838,7 +3025,7 @@ def run_inspect(
     payload: Dict[str, Any],
     emit: Any,
     *,
-    enrich_workers: int = 5,
+    enrich_workers: int = DEFAULT_ENRICH_WORKERS,
     workers: int = 4,
     time_budget: Optional[float] = None,
 ) -> None:
@@ -2880,7 +3067,7 @@ def run_inspect(
         client = HttpClient(
             base_url=API_BASE, token=token or None, cookie=cookie or None,
             referer=ref.canonical_url, origin=f"{ref.scheme}://{ref.host}",
-            timeout=25.0, delay=0.03, max_retries=3,
+            timeout=25.0, delay=DEFAULT_REQUEST_DELAY, max_retries=3,
             deadline=deadline,
         )
         inspector = Inspector(
@@ -2999,7 +3186,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--cookie", default=None, help=f"可选：浏览器 Cookie 原始字符串（默认读取 {COOKIE_ENV} 或 .env），用于读取组织内部门（departments）与读者明细")
     p.add_argument("--out-dir", default="out", help="输出目录（默认 out）")
     p.add_argument("--no-enrich-users", action="store_true", help="跳过逐用户资料补全（更快，但部门/职位/所在地等为未知）")
-    p.add_argument("--enrich-workers", type=int, default=4, help="用户资料补全的并发 GET 数（默认 4）")
+    p.add_argument("--enrich-workers", type=int, default=DEFAULT_ENRICH_WORKERS, help=f"用户资料补全的并发 GET 数（默认 {DEFAULT_ENRICH_WORKERS}）")
     p.add_argument("--workers", type=int, default=4, help="独立接口 / 历史版本详情 / 读者明细等并发 GET 数（默认 4）")
     p.add_argument("--readers", choices=["auto", "on", "off"], default="auto", help="读者明细探测策略：auto=有凭据时尝试（默认），on=总是尝试，off=不尝试")
     p.add_argument("--no-extra-actions", action="store_true", help="不尝试 watch/follow 互动用户列表")
@@ -3007,7 +3194,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--group-stats", action="store_true", help="额外尝试团队统计接口（需要 statistic:read）")
     p.add_argument("--group-members", action="store_true", help="额外尝试团队成员列表（需要 group:read）")
     p.add_argument("--max-pages", type=int, default=10, help="分页接口最多抓取的页数（每页 100 条，默认 10）")
-    p.add_argument("--delay", type=float, default=0.06, help="每次请求前的间隔秒数（默认 0.06）")
+    p.add_argument("--delay", type=float, default=DEFAULT_REQUEST_DELAY, help=f"全局最小请求间隔秒数（默认 {DEFAULT_REQUEST_DELAY}；遇 429 会自动放慢）")
     p.add_argument("--timeout", type=float, default=25.0, help="单次请求超时秒数（默认 25）")
     p.add_argument("--max-retries", type=int, default=3, help="429/5xx/网络错误的重试次数（默认 3）")
     p.add_argument("--base-url", default=API_BASE, help=argparse.SUPPRESS)

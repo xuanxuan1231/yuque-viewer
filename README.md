@@ -39,7 +39,7 @@ python web_server.py --port 9000
 | Cookie | 空 | 可选但推荐。粘贴浏览器请求头里的 `cookie` 原值后，可读取**组织内部门**（多部门完整路径，如“北大附中 - 教师 - 高中部”）、读者明细，以及更完整的组织 / 团队列表；需登录状态，读者明细还需文档管理权限 |
 | 历史版本正文 | 不抓取 | 额外抓取最近 1 / 3 / 10 个版本的正文详情 |
 | Token / Cookie 保存方式 | 仅本次标签页（`sessionStorage`） | 可选“仅本次标签页（`sessionStorage`，默认更安全，关闭标签页自动清除）”、“本机持久保存（`localStorage`，下次打开自动填充）”或“不保存（仅当前页面内存）”；可随时点击“清除已保存凭据” |
-| 补全用户资料 | 开 | 逐用户查询资料（部门 / 职位 / 所在地 / 组织 / 团队）；有 Cookie 时并发 5 路只读 GET |
+| 补全用户资料 | 开 | 逐用户查询资料（部门 / 职位 / 所在地 / 组织 / 团队）；默认 24 路并发只读 GET + HTTP 长连接复用 |
 | watch / follow 用户 | 开 | 尝试抓取收藏、关注用户列表（通常为空） |
 | 团队成员 | 关 | 额外尝试 `group:read` 接口，需要对应 Token 权限 |
 | 团队统计 | 关 | 额外尝试 `statistic:read` 接口，需要对应 Token 权限 |
@@ -63,7 +63,7 @@ python web_server.py --port 9000
 - 抓取接口：`api/inspect.py` 是 WSGI 形式的 Python Serverless Function（路由 `POST /api/inspect`），复用 `yuque_reader.run_inspect`，并且只读 GET 访问语雀；`vercel.json` 中通过 `includeFiles` 打包 `yuque_reader.py`，函数最长执行时间设为 **300 秒**（Vercel Fluid Compute Hobby 计划上限）。
 - 实时进度：Vercel 函数采用 WSGI 流式生成器 + 后台线程，边抓取边通过 NDJSON 推送 `start / progress / result / error` 事件，浏览器状态栏实时显示当前阶段、累计用时和最近进度日志；无需轮询，也不需要额外的数据库或队列。
 - 凭据与记录：Vercel 服务端不保存任何 Token / Cookie / 抓取记录；凭据只在当次函数请求内存中使用，抓取记录只存在访问者浏览器的 `localStorage`。
-- 完整抓取与时间预算：默认函数时间预算为 **280 秒**（为报告生成和传输预留约 20 秒），正常规模（含 Cookie 读取读者明细与逐用户资料补全）会在时限内完整返回。若未来数据量异常大而接近 280 秒，服务端会停止剩余的可选用户资料请求并正常返回已抓取内容，报告和接口状态中会明确标注“因时间预算跳过”，不会静默丢失数据或直接 504 超时；可通过环境变量 `YUQUE_TIME_BUDGET_SECONDS` 调整预算（需与 `vercel.json` 中的 `maxDuration` 协调，例如 Pro 计划可提高到 600 以下）。如果部署后仍遇到 60 秒超时，请在 Vercel 项目 **Settings → Functions** 确认已启用 Fluid Compute（新项目默认启用）。
+- 完整抓取与时间预算：默认函数时间预算为 **280 秒**（为报告生成和传输预留约 20 秒），逐用户资料补全采用 24 路并发 + 长连接复用，正常规模（含 Cookie 读取读者明细与 1000+ 位用户资料补全）通常可在约 1 分钟内完整返回。若未来数据量异常大而接近 280 秒，服务端会停止剩余的可选用户资料请求并正常返回已抓取内容，报告和接口状态中会明确标注“因时间预算跳过”，不会静默丢失数据或直接 504 超时；可通过环境变量 `YUQUE_TIME_BUDGET_SECONDS` 调整预算（需与 `vercel.json` 中的 `maxDuration` 协调，例如 Pro 计划可提高到 600 以下）。如果部署后仍遇到 60 秒超时，请在 Vercel 项目 **Settings → Functions** 确认已启用 Fluid Compute（新项目默认启用）。
 
 ### 页面内容
 
@@ -110,14 +110,14 @@ python yuque_reader.py "https://pkuschool.yuque.com/tqpgmr/helloswx/myxlf"
 | `--token` / `--cookie` | 显式传入凭据（也可用环境变量或 `.env`）；`--cookie` 用于组织内部门（`departments`）与读者明细 |
 | `--out-dir` | 输出目录，默认 `out` |
 | `--no-enrich-users` | 跳过逐用户资料补全，速度更快，但部门 / 职位 / 所在地变为未知 |
-| `--enrich-workers N` | 用户资料补全的并发 GET 数，默认 4（只读） |
+| `--enrich-workers N` | 用户资料补全的并发 GET 数，默认 24（上限 64；只读，1000+ 位读者时明显更快） |
 | `--workers N` | 独立接口 / 历史版本详情 / 读者明细 / 互动列表等并发 GET 数，默认 4（只读；`--delay` 仍作为全局最小请求间隔） |
 | `--readers auto\|on\|off` | 读者明细探测策略，默认 `auto` |
 | `--no-extra-actions` | 不尝试 watch / follow 用户列表 |
 | `--version-detail-count N` | 额外抓取最近 N 个版本详情 |
 | `--group-members` / `--group-stats` | 额外尝试团队成员 / 团队统计接口 |
 | `--max-pages N` | 分页接口最多抓取页数，默认 10 |
-| `--delay` / `--max-retries` | 请求间隔与重试次数 |
+| `--delay` / `--max-retries` | 全局最小请求间隔（默认 0.012 秒）与重试次数 |
 | `-v` / `--verbose` | 在终端打印每次 GET 请求（不含 Token / Cookie） |
 
 ## 数据来源与边界
@@ -153,8 +153,9 @@ python yuque_reader.py "https://pkuschool.yuque.com/tqpgmr/helloswx/myxlf"
 - 语雀 Web 接口未在官方文档中公开，可能随语雀升级而变动；失败会记录 HTTP 状态与原因，不影响其他模块。
 - 页面展示的所有时间均由 UTC 转为北京时间（UTC+8），与浏览器所在时区无关。
 - 组织内部门只在登录 Cookie 有效、且目标用户属于该组织并已加入部门时可读；不配置 Cookie 时只能读到公开 `department`（通常为 `null`）。
-- 抓取阶段已对相互独立的只读 GET 启用多线程并发：知识库/文档详情、目录/贡献者/历史版本（含版本详情）/评论/互动列表/读者明细、团队统计、以及逐用户资料补全；结果与能力列表顺序保持确定。为降低触发限流的风险，所有并发请求共享全局最小请求间隔（`--delay`），遇到 429/5xx 仍会按 `--max-retries` 重试。
-- 配置 Cookie 后读者明细通常会返回数百位读者，用户数随之增加，资料补全需要更多请求（已默认并发以缩短等待，进度会实时显示）。
+- 抓取阶段已对相互独立的只读 GET 启用多线程并发：知识库/文档详情、目录/贡献者/历史版本（含版本详情）/评论/互动列表/读者明细、团队统计、以及逐用户资料补全；结果与能力列表顺序保持确定。
+- 大量用户补全优化：逐用户资料补全默认并发 **24 路**（`--enrich-workers` 可调，上限 64），每个工作线程对 `*.yuque.com/api/` 只读 GET 复用 HTTP(S) 长连接（keep-alive，省去逐请求 TLS 握手；使用系统代理时自动回退），并实时显示 `已完成/总数、百分比、人/秒、预计剩余时间`。实测 40 位用户（120 次资料请求）约 2–3 秒完成；1000+ 位读者通常可在约 1 分钟内完成（受网络延迟与是否触发限流影响）。
+- 限流保护：所有并发请求共享全局最小请求间隔（`--delay`，默认 0.012 秒，约 83 次/秒上限）。若收到 HTTP 429，会全局暂停所有并发请求（优先遵循 `Retry-After`）、自动放慢后续间隔并按 `--max-retries` 重试，避免其它线程继续撞击限流；普通 5xx/网络错误仍按原策略重试。
 - 读者逐次访问记录受语雀接口限制：`pv_list` 只返回最近最多 1,000 条，超过部分（更早的访问）无法通过 API 获取；`uv_list` 独有的读者只能看到最近访问时间，看不到更早的逐次记录。工具会明确显示截断与数据来源，不会编造记录。
 
 ## 只读与隐私
@@ -172,7 +173,7 @@ python yuque_reader.py "https://pkuschool.yuque.com/tqpgmr/helloswx/myxlf"
 python -m unittest discover -s tests -v
 ```
 
-单元测试覆盖链接解析、`window.appData` 解析、正文资源提取、多部门合并与状态判定、组织内 profile（Cookie 模式）与站点域名校验、只读 HTTP 客户端、并发抓取与输出确定性、时间预算 / 截止点降级、读者时间线 / 按读者聚合 / 截断标记、Markdown 报告生成（含读者逐次访问）、Web 静态 / 流式接口、Vercel 配置与 WSGI 流式 Serverless 入口，不访问外部网络。
+单元测试覆盖链接解析、`window.appData` 解析、正文资源提取、多部门合并与状态判定、组织内 profile（Cookie 模式）与站点域名校验、只读 HTTP 客户端（含长连接复用、断线重连、429 全局退避）、并发抓取与输出确定性、时间预算 / 截止点降级、读者时间线 / 按读者聚合 / 截断标记、Markdown 报告生成（含读者逐次访问）、Web 静态 / 流式接口、Vercel 配置与 WSGI 流式 Serverless 入口，不访问外部网络。
 
 ## 项目结构
 

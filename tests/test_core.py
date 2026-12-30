@@ -480,7 +480,7 @@ class TestHttpClientReadOnly(unittest.TestCase):
             captured.append(req)
             return FakeResponse(b'{"data": [1, 2, 3]}', 200)
 
-        client = core.HttpClient(token=FAKE_TOKEN, cookie=FAKE_COOKIE, delay=0, max_retries=1)
+        client = core.HttpClient(token=FAKE_TOKEN, cookie=FAKE_COOKIE, delay=0, max_retries=1, keepalive=False)
         with mock.patch.object(core.urllib.request, "urlopen", side_effect=fake_urlopen):
             data = client.get_json("/api/v2/test", {"q": "a b", "skip": None}, label="单测接口")
 
@@ -508,7 +508,7 @@ class TestHttpClientReadOnly(unittest.TestCase):
             captured.append(req)
             return FakeResponse(b'{"data": {"departments": ["\\u5317\\u5927\\u9644\\u4e2d"]}}', 200)
 
-        client = core.HttpClient(token=FAKE_TOKEN, cookie=FAKE_COOKIE, delay=0, max_retries=1)
+        client = core.HttpClient(token=FAKE_TOKEN, cookie=FAKE_COOKIE, delay=0, max_retries=1, keepalive=False)
         with mock.patch.object(core.urllib.request, "urlopen", side_effect=fake_urlopen):
             data = client.get_json("https://org.example.yuque.com/api/users/1/profile", label="组织内资料", auth=False)
 
@@ -528,7 +528,7 @@ class TestHttpClientReadOnly(unittest.TestCase):
                 req.full_url, 401, "Unauthorized", hdrs=None, fp=io.BytesIO(b'{"message":"invalid token"}')
             )
 
-        client = core.HttpClient(token=FAKE_TOKEN, delay=0, max_retries=3)
+        client = core.HttpClient(token=FAKE_TOKEN, delay=0, max_retries=3, keepalive=False)
         with mock.patch.object(core.urllib.request, "urlopen", side_effect=fake_urlopen) as mocked:
             with self.assertRaises(core.HttpError) as ctx:
                 client.get_json("/api/v2/user", label="身份")
@@ -552,7 +552,7 @@ class TestHttpClientReadOnly(unittest.TestCase):
                 )
             return FakeResponse(b'{"ok": true}', 200)
 
-        client = core.HttpClient(delay=0, max_retries=3)
+        client = core.HttpClient(delay=0, max_retries=3, keepalive=False)
         with mock.patch.object(core.urllib.request, "urlopen", side_effect=fake_urlopen), \
                 mock.patch.object(core.time, "sleep") as sleeper:
             data = client.get_json("/api/v2/retry", label="重试接口")
@@ -565,19 +565,153 @@ class TestHttpClientReadOnly(unittest.TestCase):
 
     def test_get_text_decodes_utf8(self) -> None:
         html = "<html><body>中文页面</body></html>"
-        client = core.HttpClient(delay=0, max_retries=1)
+        client = core.HttpClient(delay=0, max_retries=1, keepalive=False)
         with mock.patch.object(core.urllib.request, "urlopen", return_value=FakeResponse(html.encode("utf-8"), 200)) as mocked:
             text = client.get_text("https://demo.yuque.com/team/book/doc", label="公开页面")
         self.assertEqual(text, html)
         self.assertEqual(mocked.call_args[0][0].get_method(), "GET")
 
     def test_deadline_prevents_new_requests(self) -> None:
-        client = core.HttpClient(delay=0, max_retries=1, deadline=time.monotonic() - 1)
+        client = core.HttpClient(delay=0, max_retries=1, deadline=time.monotonic() - 1, keepalive=False)
         with mock.patch.object(core.urllib.request, "urlopen") as mocked:
             with self.assertRaises(core.HttpError) as ctx:
                 client.get_json("/api/v2/test", label="超时预算")
         self.assertEqual(mocked.call_count, 0)
         self.assertIn("时间预算", ctx.exception.message)
+
+    def test_keepalive_reuses_connection_for_api_get(self) -> None:
+        class DummySock:
+            def __init__(self) -> None:
+                self.timeouts = []
+
+            def settimeout(self, t) -> None:
+                self.timeouts.append(t)
+
+        class DummyResp:
+            status = 200
+            will_close = False
+            headers = {}
+
+            def __init__(self, body: bytes) -> None:
+                self._body = body
+
+            def read(self) -> bytes:
+                return self._body
+
+        class DummyConn:
+            def __init__(self, scheme, host, port, timeout):
+                self.scheme, self.host, self.port = scheme, host, port
+                self.sock = DummySock()
+                self.requests = []
+                self.closed = 0
+                self.timeout = timeout
+
+            def request(self, method, path, headers=None):
+                self.requests.append((method, path, dict(headers or {})))
+
+            def getresponse(self):
+                return DummyResp(b'{"data": {"ok": true}}')
+
+            def close(self):
+                self.closed += 1
+
+        created = []
+
+        def fake_new(client, scheme, host, port, timeout):
+            conn = DummyConn(scheme, host, port, timeout)
+            created.append(conn)
+            return conn
+
+        client = core.HttpClient(token=FAKE_TOKEN, cookie=FAKE_COOKIE, delay=0, max_retries=1)
+        client._proxy_checked = True
+        client._proxy_map = {}
+        with mock.patch.object(core.HttpClient, "_new_connection", fake_new):
+            first = client.get_json("/api/users/1/profile", label="用户1")
+            second = client.get_json("/api/users/2/profile", label="用户1")
+        self.assertEqual(first, {"data": {"ok": True}})
+        self.assertEqual(second, {"data": {"ok": True}})
+        self.assertEqual(len(created), 1)
+        conn = created[0]
+        self.assertEqual([r[0] for r in conn.requests], ["GET", "GET"])
+        self.assertEqual([r[1] for r in conn.requests], ["/api/users/1/profile", "/api/users/2/profile"])
+        self.assertEqual(conn.requests[0][2].get("X-Auth-Token"), FAKE_TOKEN)
+        self.assertEqual(conn.requests[0][2].get("Cookie"), FAKE_COOKIE)
+        self.assertEqual(conn.closed, 0)
+        self.assertNotIn(FAKE_TOKEN, json.dumps(client.request_log, ensure_ascii=False))
+        self.assertNotIn(FAKE_COOKIE, json.dumps(client.request_log, ensure_ascii=False))
+
+    def test_keepalive_retries_once_on_stale_connection(self) -> None:
+        class DummySock:
+            def settimeout(self, t) -> None:
+                pass
+
+        class DummyResp:
+            status = 200
+            will_close = False
+            headers = {}
+
+            def __init__(self, body: bytes) -> None:
+                self._body = body
+
+            def read(self) -> bytes:
+                return self._body
+
+        class FlakyConn:
+            def __init__(self, index: int):
+                self.index = index
+                self.sock = DummySock()
+                self.calls = 0
+                self.closed = 0
+                self.timeout = 10
+
+            def request(self, method, path, headers=None):
+                self.calls += 1
+                if self.index == 1 and self.calls == 2:
+                    raise core.http.client.RemoteDisconnected("stale keep-alive")
+
+            def getresponse(self):
+                return DummyResp(b'{"ok": true}')
+
+            def close(self):
+                self.closed += 1
+
+        created = []
+
+        def fake_new(client, scheme, host, port, timeout):
+            conn = FlakyConn(len(created) + 1)
+            created.append(conn)
+            return conn
+
+        client = core.HttpClient(delay=0, max_retries=1, keepalive=True)
+        client._proxy_checked = True
+        client._proxy_map = {}
+        with mock.patch.object(core.HttpClient, "_new_connection", fake_new):
+            self.assertEqual(client.get_json("/api/users/1/profile"), {"ok": True})
+            self.assertEqual(client.get_json("/api/users/2/profile"), {"ok": True})
+        self.assertEqual(len(created), 2)
+        self.assertEqual(created[0].closed, 1)
+        self.assertEqual(created[1].calls, 1)
+
+    def test_429_pauses_globally_and_slows_delay(self) -> None:
+        headers = {"Retry-After": "1"}
+        calls = {"n": 0}
+
+        def fake_open(url, req_headers, timeout):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise core._HTTPStatusError(429, headers, b'{"message":"too many requests"}', url)
+            return 200, b'{"ok": true}'
+
+        client = core.HttpClient(delay=0.01, max_retries=3, keepalive=False)
+        with mock.patch.object(client, "_open_url", side_effect=fake_open), \
+                mock.patch.object(core.time, "sleep") as sleeper:
+            data = client.get_json("/api/users/1/profile")
+        self.assertEqual(data, {"ok": True})
+        self.assertEqual(calls["n"], 2)
+        self.assertEqual(client.delay, 0.02)
+        sleeps = [call.args[0] for call in sleeper.call_args_list if call.args]
+        self.assertTrue(any(abs(s - 1.0) < 1e-6 for s in sleeps), sleeps)
+        self.assertEqual([x["status"] for x in client.request_log], [429, 200])
 
 
 # ---------------------------------------------------------------------------
@@ -1266,6 +1400,39 @@ class TestThreadedFetch(unittest.TestCase):
         self.assertEqual(report["interactions"]["likes"]["fetched_count"], 1)
         self.assertFalse(report["meta"]["cookie_configured"])
 
+    def test_enrich_users_runs_in_parallel_with_deterministic_capabilities(self) -> None:
+        barrier = threading.Barrier(4, timeout=5)
+
+        class ParallelEnrichClient:
+            token = FAKE_TOKEN
+            cookie = None
+
+            def get_json(self, path, params=None, *, label="", auth=True):
+                if path.endswith("/profile"):
+                    barrier.wait()
+                    uid = int(path.split("/users/")[1].split("/")[0])
+                    return {"data": {"department": f"D{uid}"}}
+                if path.endswith("/organizations"):
+                    return {"data": []}
+                if path.endswith("/groups"):
+                    return {"data": []}
+                raise AssertionError("未预期的路径：" + path)
+
+        base = core.InspectorBase(
+            self.ref, ParallelEnrichClient(), enrich_users=True, enrich_workers=4,
+        )
+        for uid in (1, 2, 3, 4):
+            base.register_unknown_user(uid, "读者")
+        base.enrich_all_users()
+        self.assertEqual(len(base.capabilities), 4)
+        self.assertEqual([c["label"] for c in base.capabilities[:3]], [x[2] for x in core.ENRICH_ENDPOINTS])
+        for cap in base.capabilities[:3]:
+            self.assertTrue(cap["ok"], cap)
+            self.assertEqual(cap["count"], 4)
+        users = {u["id"]: u for u in base.finalize_users()}
+        for uid in (1, 2, 3, 4):
+            self.assertEqual(users[uid]["department"], f"D{uid}")
+
     def test_deadline_skips_remaining_enrichment_without_errors(self) -> None:
         class NoNetworkClient:
             token = FAKE_TOKEN
@@ -1302,6 +1469,7 @@ class TestThreadedFetch(unittest.TestCase):
             def __init__(self, ref, client, **kwargs):
                 captured["kwargs"] = kwargs
                 captured["client_deadline"] = client.deadline
+                captured["client_delay"] = client.delay
 
             def run(self):
                 return make_report()
@@ -1316,6 +1484,10 @@ class TestThreadedFetch(unittest.TestCase):
         self.assertGreaterEqual(deadline, t0 + 9)
         self.assertLessEqual(deadline, time.monotonic() + 10.5)
         self.assertEqual(captured["client_deadline"], deadline)
+        self.assertEqual(captured["client_delay"], core.DEFAULT_REQUEST_DELAY)
+        self.assertEqual(captured["kwargs"]["enrich_workers"], core.DEFAULT_ENRICH_WORKERS)
+        self.assertGreaterEqual(core.DEFAULT_ENRICH_WORKERS, 16)
+        self.assertLessEqual(core.DEFAULT_REQUEST_DELAY, 0.02)
 
 
 # ---------------------------------------------------------------------------
